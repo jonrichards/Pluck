@@ -26,7 +26,7 @@ It decouples input and output routing, letting you plug your guitar into any phy
 
 - **macOS**: 12.0 (Monterey) or later
 - **Audio Plugin**: Line 6 Helix Native Audio Unit (`.component`) installed on your system.
-- **Xcode**: Command Line Tools installed (Xcode 14 or later) if building from source.
+- **Xcode**: Xcode 14 or later if building from source (the Command Line Tools alone are not enough).
 
 ---
 
@@ -105,7 +105,7 @@ Pluck does not track bulky `.xcodeproj` bundles in Git. Instead, it generates a 
 ```
 
 1. **Input Stage:** An `AUHAL` audio unit attaches directly to the selected hardware input device on Element 1. It extracts the chosen mono input channel and writes incoming samples into a lock-free single-producer single-consumer ring buffer.
-2. **Buffering & Drift:** The ring buffer uses monotonic atomic counters (`OSAtomicAdd64Barrier` / CAS) with wrap-around masking. When independent hardware clocks drift, an adaptive latency window adjusts read pointers without stalling audio.
+2. **Buffering & Drift:** The ring buffer uses monotonic atomic counters (C11 `stdatomic` with acquire/release ordering) with wrap-around masking. When independent hardware clocks drift, an adaptive latency window adjusts read pointers without stalling audio.
 3. **Processing & Output:** `AVAudioSourceNode` pulls samples from the ring buffer, feeding them into `AVAudioEngine`. Audio passes through the Line 6 Helix Native Audio Unit, through volume/metering taps, and into the hardware output device.
 
 ---
