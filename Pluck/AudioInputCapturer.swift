@@ -228,7 +228,9 @@ final class AudioInputCapturer {
             srcBuf.frameLength = inNumberFrames
             dstBuf.frameLength = dstBuf.frameCapacity
 
-            var didProvide = false
+            // Safe because convert() calls the input block synchronously here; pre-macOS 27 SDKs declare it @Sendable.
+            nonisolated(unsafe) var didProvide = false
+            nonisolated(unsafe) let source = srcBuf
             var convError: NSError?
             let convStatus = converter.convert(to: dstBuf, error: &convError) { _, outStatus in
                 if didProvide {
@@ -237,7 +239,7 @@ final class AudioInputCapturer {
                 }
                 didProvide = true
                 outStatus.pointee = .haveData
-                return srcBuf
+                return source
             }
             if convStatus == .haveData || convStatus == .inputRanDry {
                 ringBuffer.write(from: dstData, count: Int(dstBuf.frameLength))

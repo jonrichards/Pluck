@@ -478,6 +478,26 @@ final class PluckTests: XCTestCase {
         XCTAssertTrue(manager.hasAcousticFeedbackRisk)
     }
 
+    func testNotificationObserverTokenRemovesObserverWhenReleasedOffThread() {
+        let name = Notification.Name("pl.tepper.PluckTests.\(UUID().uuidString)")
+        let delivered = DispatchSemaphore(value: 0)
+        let observer = NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil) { _ in
+            delivered.signal()
+        }
+        // Unmanaged so the final release happens on the background queue, not on this thread
+        let token = Unmanaged.passRetained(NotificationObserverToken(observer))
+
+        NotificationCenter.default.post(name: name, object: nil)
+        XCTAssertEqual(delivered.wait(timeout: .now()), .success, "The observer must fire while the token is alive.")
+
+        let released = DispatchGroup()
+        DispatchQueue.global().async(group: released) { token.release() }
+        XCTAssertEqual(released.wait(timeout: .now() + 5.0), .success, "Releasing the token timed out or deadlocked.")
+
+        NotificationCenter.default.post(name: name, object: nil)
+        XCTAssertEqual(delivered.wait(timeout: .now()), .timedOut, "Releasing the token must remove the observer.")
+    }
+
     @MainActor
     func testMeterModelLogarithmicDBAndClip() {
         let meter = AudioMeterModel()

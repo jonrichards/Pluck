@@ -360,6 +360,11 @@ private struct RoutingSnapshot: Sendable {
     let isBypassed: Bool
 }
 
+/// Carries a value across a concurrency boundary that the compiler cannot verify.
+private struct UncheckedSendable<Value>: @unchecked Sendable {
+    let value: Value
+}
+
 /// Serializes all hardware, CoreAudio aggregate, and `AVAudioEngine` mutations onto `audioQueue`.
 private final class AudioQueueWorker: @unchecked Sendable {
     let audioQueue = DispatchQueue(label: "pl.tepper.pluck.audioQueue", qos: .userInitiated)
@@ -484,8 +489,10 @@ private final class AudioQueueWorker: @unchecked Sendable {
 
         backend.instantiateAudioUnit(desc) { [weak self] audioUnit, error in
             guard let self = self else { return }
+            // Boxing is safe because AVAudioUnit is Sendable; SDKs before macOS 27 just do not declare it.
+            let loaded = UncheckedSendable(value: audioUnit)
             self.audioQueue.async {
-                guard let au = audioUnit else {
+                guard let au = loaded.value else {
                     let msg = error?.localizedDescription ?? "Unknown error"
                     self.logger.error("Failed to instantiate Helix Native: \(msg, privacy: .public)")
                     let owner = self.owner
@@ -499,10 +506,11 @@ private final class AudioQueueWorker: @unchecked Sendable {
                 self.helixUnit = au
                 self.backend.preparePassively(audioUnit: au, ringBuffer: self.ringBuffer)
                 let owner = self.owner
+                let unit = UncheckedSendable(value: au)
                 Task { @MainActor in
-                    owner?.handleHelixLoadedOnMain(unit: au)
+                    owner?.handleHelixLoadedOnMain(unit: unit.value)
                     self.audioQueue.async {
-                        completion(au)
+                        completion(unit.value)
                     }
                 }
             }
@@ -649,6 +657,20 @@ private final class AudioQueueWorker: @unchecked Sendable {
     }
 }
 
+/// Token managing the lifetime of a block-based `NotificationCenter` observer.
+/// Safe to release from any thread.
+final class NotificationObserverToken: @unchecked Sendable {
+    private let observer: NSObjectProtocol
+
+    init(_ observer: NSObjectProtocol) {
+        self.observer = observer
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(observer)
+    }
+}
+
 /// Manages audio hardware routing, Line 6 Helix Native AU hosting, preset persistence, and metering.
 @MainActor
 public final class AudioEngineManager: ObservableObject {
@@ -760,7 +782,7 @@ public final class AudioEngineManager: ObservableObject {
     private var meterTimer: Timer?
     private var activityToken: NSObjectProtocol? = nil
     private var deviceListenerToken: DeviceListenerToken?
-    private var engineConfigObserver: NSObjectProtocol?
+    private var engineConfigObserver: NotificationObserverToken?
 
     public convenience init(autoActivate: Bool = false) {
         self.init(
@@ -822,14 +844,6 @@ public final class AudioEngineManager: ObservableObject {
 
         if autoActivate {
             activate()
-        }
-    }
-
-    deinit {
-        meterTimer?.invalidate()
-        deviceListenerToken?.invalidate()
-        if let observer = engineConfigObserver {
-            NotificationCenter.default.removeObserver(observer)
         }
     }
 
@@ -897,7 +911,7 @@ public final class AudioEngineManager: ObservableObject {
             currentWorker.handleTopologyChanged()
         }
 
-        engineConfigObserver = NotificationCenter.default.addObserver(
+        engineConfigObserver = NotificationObserverToken(NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: nil,
             queue: nil
@@ -907,7 +921,7 @@ public final class AudioEngineManager: ObservableObject {
                 guard currentWorker.activeEngineMatches(changedEngineID) else { return }
                 currentWorker.handleTopologyChanged()
             }
-        }
+        })
 
         engineState = .loadingPlugin
         currentWorker.activatePassively()
@@ -1149,7 +1163,11 @@ public final class AudioEngineManager: ObservableObject {
 
     private func startMeterTimer() {
         meterTimer?.invalidate()
-        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] _ in
+        meterTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { [weak self] timer in
+            guard self != nil else {
+                timer.invalidate()
+                return
+            }
             Task { @MainActor in
                 guard let self = self, self.isRunning else { return }
                 let (inRMS, inPeak) = self.ringBuffer.consumeInputMetrics()

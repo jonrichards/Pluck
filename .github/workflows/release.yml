@@ -114,12 +114,7 @@ jobs:
 
       - name: Verify Swift 6 Strict Concurrency & Run TSan Tests
         run: |
-          xcrun swiftc -typecheck \
-            -sdk "$(xcrun --show-sdk-path --sdk macosx)" \
-            -target arm64-apple-macosx12.0 \
-            -strict-concurrency=complete \
-            -import-objc-header Pluck/PluckAtomics.h \
-            Pluck/*.swift
+          make check-concurrency
           make test
 
       - name: Build Universal Release Application

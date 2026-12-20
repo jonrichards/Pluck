@@ -1,6 +1,6 @@
 VERSION := $(shell /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Pluck/Info.plist)
 
-.PHONY: all generate build test run clean release dmg
+.PHONY: all generate build test check-concurrency run clean release dmg
 
 all: generate build
 
@@ -14,6 +14,16 @@ build: generate
 
 test: generate
 	xcodebuild -project Pluck.xcodeproj -scheme PluckTests -configuration Debug -sdk macosx -enableThreadSanitizer YES test CONFIGURATION_BUILD_DIR=$(PWD)/build/Debug
+
+# SIL emission catches isolation diagnostics missed by -typecheck
+check-concurrency:
+	xcrun swiftc -emit-sil -wmo -o /dev/null \
+		-sdk "$$(xcrun --show-sdk-path --sdk macosx)" \
+		-target arm64-apple-macosx12.0 \
+		-strict-concurrency=complete \
+		-warnings-as-errors \
+		-import-objc-header Pluck/PluckAtomics.h \
+		Pluck/*.swift
 
 run: build
 	./build/Debug/Pluck.app/Contents/MacOS/Pluck

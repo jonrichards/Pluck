@@ -52,7 +52,7 @@ Please follow these steps to make a contribution:
 - **CoreAudio Boundaries**: Keep low-level hardware discovery and device configuration in [CoreAudioHelper.swift](Pluck/CoreAudioHelper.swift), lock-free ring buffering in [AudioRingBuffer.swift](Pluck/AudioRingBuffer.swift), and AUHAL capture in [AudioInputCapturer.swift](Pluck/AudioInputCapturer.swift).
 - **Real-Time Thread Hygiene**: The audio IO render callback runs on high-priority real-time threads. Never allocate memory, lock mutexes, perform ObjC/Swift retain-releases (`[weak self]`), or do I/O on the audio thread.
 - **Thread Safety**: Never write to `@Published` properties from the real-time audio thread or background queues. Bridge real-time metrics (e.g. VU meters) with C11 atomics in [PluckAtomics.h](Pluck/PluckAtomics.h).
-- **ThreadSanitizer & Strict Concurrency**: All changes must pass `make test` under ThreadSanitizer and compile with zero warnings under `-strict-concurrency=complete`.
+- **ThreadSanitizer & Strict Concurrency**: All changes must pass `make test` under ThreadSanitizer and compile with zero warnings under `-strict-concurrency=complete` (`make check-concurrency`).
 - **Logging**: Use `os.Logger` (`subsystem: "pl.tepper.Pluck"`), never `print` or `fflush(stdout)`.
 - **Self-Documenting Code**: Document public classes, structs, and methods using Swift's standard Triple-Slash (`///`) doc comment syntax.
 
