@@ -14,6 +14,7 @@ private final class MockAudioHardware: AudioHardwareProviding, @unchecked Sendab
     var sampleRates: [AudioDeviceID: Double] = [:]
     var destroyedOrphansCount = 0
     var createdAggregateID: AudioDeviceID = 9000
+    var listenerQueue: DispatchQueue?
     var listenerBlock: (@Sendable () -> Void)?
 
     init(devices: [AudioDevice], defaultInputID: AudioDeviceID? = nil, defaultOutputID: AudioDeviceID? = nil) {
@@ -92,6 +93,7 @@ private final class MockAudioHardware: AudioHardwareProviding, @unchecked Sendab
 
     func addDevicesListener(queue: DispatchQueue, block: @escaping @Sendable () -> Void) -> DeviceListenerToken? {
         lock.lock()
+        self.listenerQueue = queue
         self.listenerBlock = block
         lock.unlock()
         return nil
@@ -100,9 +102,12 @@ private final class MockAudioHardware: AudioHardwareProviding, @unchecked Sendab
     func simulateDeviceListChange(_ newDevices: [AudioDevice]) {
         lock.lock()
         self.devices = newDevices
+        let queue = self.listenerQueue
         let block = self.listenerBlock
         lock.unlock()
-        block?()
+        if let queue, let block {
+            queue.async(execute: block)
+        }
     }
 }
 
@@ -114,7 +119,8 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
     private var _stopCount = 0
     private var _isRunning = false
     private var _shouldThrowOnStart = false
-    private var _configureDelaySeconds: TimeInterval = 0
+    private var _isConfiguring = false
+    private var _configureGate: DispatchSemaphore? = nil
 
     var activeEngineID: ObjectIdentifier? {
         get { lock.withLock { _activeEngineID } }
@@ -143,9 +149,13 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
         set { lock.withLock { _shouldThrowOnStart = newValue } }
     }
 
-    var configureDelaySeconds: TimeInterval {
-        get { lock.withLock { _configureDelaySeconds } }
-        set { lock.withLock { _configureDelaySeconds = newValue } }
+    var isConfiguring: Bool {
+        lock.withLock { _isConfiguring }
+    }
+
+    var configureGate: DispatchSemaphore? {
+        get { lock.withLock { _configureGate } }
+        set { lock.withLock { _configureGate = newValue } }
     }
 
     func isComponentAvailable(_ desc: AudioComponentDescription) -> Bool {
@@ -171,11 +181,13 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
         ringBuffer: AudioRingBuffer,
         shouldStart: Bool
     ) throws {
-        let delay = configureDelaySeconds
-        if delay > 0 {
-            Thread.sleep(forTimeInterval: delay)
+        let gate: DispatchSemaphore? = lock.withLock {
+            _isConfiguring = true
+            return _configureGate
         }
+        gate?.wait()
         try lock.withLock {
+            _isConfiguring = false
             _configureCount += 1
             if _shouldThrowOnStart {
                 throw NSError(domain: "MockAudioBackend", code: -2, userInfo: [NSLocalizedDescriptionKey: "Simulated start error"])
@@ -192,15 +204,48 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
     }
 }
 
+private final class MockUserDefaults: UserDefaults, @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [String: Any] = [:]
+
+    override func object(forKey defaultName: String) -> Any? {
+        lock.withLock { values[defaultName] }
+    }
+
+    override func set(_ value: Any?, forKey defaultName: String) {
+        lock.withLock { values[defaultName] = value }
+    }
+}
+
+private struct MockMicrophonePermission: MicrophonePermissionProviding {
+    func authorizationStatus() -> AVAuthorizationStatus { .authorized }
+
+    func requestAccess(completion: @escaping @Sendable (Bool) -> Void) { completion(true) }
+}
+
 // MARK: - Test Suite
 
 final class PluckTests: XCTestCase {
 
     private func makeIsolatedDefaults() -> UserDefaults {
-        let suite = "pl.tepper.PluckTests.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suite)!
-        defaults.removePersistentDomain(forName: suite)
-        return defaults
+        MockUserDefaults()
+    }
+
+    @MainActor
+    private func waitUntil(
+        timeout: TimeInterval = 5.0,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ condition: () -> Bool
+    ) async {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            guard Date() < deadline else {
+                XCTFail("Timed out waiting for condition.", file: file, line: line)
+                return
+            }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
     }
 
     // MARK: - Ring Buffer Tests
@@ -439,26 +484,55 @@ final class PluckTests: XCTestCase {
     }
 
     @MainActor
-    func testStopDuringStartRaceRegression() async throws {
+    func testStopDuringStartRaceRegression() async {
         let dev = AudioDevice(deviceID: 10, name: "Interface", uid: "if-uid", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
         let hardware = MockAudioHardware(devices: [dev], defaultInputID: 10, defaultOutputID: 10)
         let backend = MockAudioBackend()
-        backend.configureDelaySeconds = 0.05
+        let configureGate = DispatchSemaphore(value: 0)
+        backend.configureGate = configureGate
         let defaults = makeIsolatedDefaults()
 
-        let manager = AudioEngineManager(hardware: hardware, backend: backend, userDefaults: defaults)
-        manager.activate()
+        let manager = AudioEngineManager(hardware: hardware, backend: backend, microphonePermission: MockMicrophonePermission(), userDefaults: defaults)
+        var startCallbacks = 0
+        manager.engineStartCallbackObserver = { startCallbacks += 1 }
 
         // Simulate start -> immediate panic stop
+        manager.startEngine()
+        await waitUntil { backend.isConfiguring }
         manager.stopEngine()
-        try await Task.sleep(nanoseconds: 100_000_000)
+        configureGate.signal()
+        await waitUntil { startCallbacks == 1 && !backend.isRunning }
 
+        XCTAssertEqual(backend.configureCount, 1)
         XCTAssertFalse(manager.isRunning)
         XCTAssertFalse(backend.isRunning)
     }
 
     @MainActor
-    func testUSBDisconnectStopsEngineInsteadOfBuiltInMic() async throws {
+    func testUSBDisconnectStopsEngineInsteadOfBuiltInMic() async {
+        let usb = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
+        let builtInMic = AudioDevice(deviceID: 11, name: "MacBook Pro Microphone", uid: "BuiltInMicrophoneDevice", inputChannels: 1, outputChannels: 0, sampleRate: 48000)
+        let headphones = AudioDevice(deviceID: 12, name: "External Headphones", uid: "hp-uid", inputChannels: 0, outputChannels: 2, sampleRate: 48000)
+
+        let hardware = MockAudioHardware(devices: [usb, builtInMic, headphones], defaultInputID: 10, defaultOutputID: 12)
+        let backend = MockAudioBackend()
+        let defaults = makeIsolatedDefaults()
+
+        let manager = AudioEngineManager(hardware: hardware, backend: backend, microphonePermission: MockMicrophonePermission(), userDefaults: defaults)
+        manager.startEngine()
+        await waitUntil { manager.isRunning }
+        XCTAssertTrue(manager.isRunning)
+
+        hardware.simulateDeviceListChange([builtInMic, headphones])
+        await waitUntil { manager.engineState.isError && !backend.isRunning }
+
+        XCTAssertTrue(manager.engineState.isError)
+        XCTAssertFalse(backend.isRunning)
+        XCTAssertEqual(backend.configureCount, 1, "The engine must not restart on the built-in microphone.")
+    }
+
+    @MainActor
+    func testBuiltInMicAndSpeakersFlagFeedbackRisk() {
         let usb = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
         let builtInMic = AudioDevice(deviceID: 11, name: "MacBook Pro Microphone", uid: "BuiltInMicrophoneDevice", inputChannels: 1, outputChannels: 0, sampleRate: 48000)
         let headphones = AudioDevice(deviceID: 12, name: "External Headphones", uid: "hp-uid", inputChannels: 0, outputChannels: 2, sampleRate: 48000)

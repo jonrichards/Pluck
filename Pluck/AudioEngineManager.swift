@@ -117,6 +117,23 @@ public struct SystemAudioHardware: AudioHardwareProviding {
     }
 }
 
+/// Abstraction over microphone permission for hermetic unit testing.
+protocol MicrophonePermissionProviding: Sendable {
+    func authorizationStatus() -> AVAuthorizationStatus
+    func requestAccess(completion: @escaping @Sendable (Bool) -> Void)
+}
+
+/// Live microphone permission backed by `AVCaptureDevice`.
+struct SystemMicrophonePermission: MicrophonePermissionProviding {
+    func authorizationStatus() -> AVAuthorizationStatus {
+        AVCaptureDevice.authorizationStatus(for: .audio)
+    }
+
+    func requestAccess(completion: @escaping @Sendable (Bool) -> Void) {
+        AVCaptureDevice.requestAccess(for: .audio, completionHandler: completion)
+    }
+}
+
 /// Abstraction over `AVAudioEngine` + `AudioInputCapturer` graph lifecycle for deterministic testing.
 protocol AudioBackendControlling: AnyObject, Sendable {
     var activeEngineID: ObjectIdentifier? { get }
@@ -773,6 +790,10 @@ public final class AudioEngineManager: ObservableObject {
         AudioQueueWorker(owner: self, hardware: hardware, backend: backendInstance, ringBuffer: ringBuffer)
     }()
     private let backendInstance: AudioBackendControlling
+    private let microphonePermission: MicrophonePermissionProviding
+
+    /// Test hook called after each engine-start callback from the worker, including stale ones.
+    var engineStartCallbackObserver: (() -> Void)?
 
     private var isInitialized = false
     private var isActivated = false
@@ -798,6 +819,7 @@ public final class AudioEngineManager: ObservableObject {
     init(
         hardware: AudioHardwareProviding,
         backend: AudioBackendControlling?,
+        microphonePermission: MicrophonePermissionProviding = SystemMicrophonePermission(),
         userDefaults: UserDefaults = .standard,
         fileManager: FileManager = .default,
         stateDirectoryURL: URL? = nil,
@@ -805,6 +827,7 @@ public final class AudioEngineManager: ObservableObject {
     ) {
         self.hardware = hardware
         self.backendInstance = backend ?? LiveAudioBackend()
+        self.microphonePermission = microphonePermission
         self.userDefaults = userDefaults
         self.fileManager = fileManager
         self.customStateDirectoryURL = stateDirectoryURL
@@ -901,7 +924,7 @@ public final class AudioEngineManager: ObservableObject {
         isActivated = true
         logger.info("Activating AudioEngineManager...")
 
-        let authStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let authStatus = microphonePermission.authorizationStatus()
         if authStatus == .denied || authStatus == .restricted {
             micPermissionDenied = true
         }
@@ -928,12 +951,12 @@ public final class AudioEngineManager: ObservableObject {
     }
 
     public func checkAndRequestMicrophoneAccess(completion: @escaping @MainActor @Sendable (Bool) -> Void) {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        switch microphonePermission.authorizationStatus() {
         case .authorized:
             micPermissionDenied = false
             completion(true)
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .audio) { granted in
+            microphonePermission.requestAccess { granted in
                 Task { @MainActor in
                     self.micPermissionDenied = !granted
                     if !granted {
@@ -1042,6 +1065,7 @@ public final class AudioEngineManager: ObservableObject {
     }
 
     fileprivate func handleEngineStartedOnMain(version: Int, latencyMs: Double) {
+        defer { engineStartCallbackObserver?() }
         guard latestPublishedVersion == version else { return }
         logger.info("Audio engine active (est. latency \(latencyMs, format: .fixed(precision: 1)) ms).")
         estimatedRoundTripLatencyMs = latencyMs
