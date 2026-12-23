@@ -305,7 +305,7 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let unit = manager.activeUnit {
-                // Auto-fit sizes the window for the editor plus whatever sidebar is showing.
+                // A first launch fits the window to the editor plus whatever sidebar is showing.
                 AUViewRepresentable(
                     audioUnit: unit,
                     minimumEditorSize: editorMinSize,

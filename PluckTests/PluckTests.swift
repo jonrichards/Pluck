@@ -346,6 +346,68 @@ private final class MockMIDIHardware: MIDIHardwareProviding, @unchecked Sendable
 
 // MARK: - Test Suite
 
+/// Window that takes any frame it is given, with a live-resize state and autosave name the test controls.
+private final class TestEditorWindow: NSWindow {
+    var simulatesLiveResize = false
+    var simulatedAutosaveName = ""
+
+    override var inLiveResize: Bool { simulatesLiveResize }
+    override var frameAutosaveName: NSWindow.FrameAutosaveName { simulatedAutosaveName }
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
+
+    static func make(contentSize: NSSize) -> TestEditorWindow {
+        let window = TestEditorWindow(
+            contentRect: NSRect(origin: NSPoint(x: 200, y: 200), size: contentSize),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: true
+        )
+        window.isReleasedWhenClosed = false
+        return window
+    }
+}
+
+/// An editor scroll view in an off-screen window, with the growth timer and the screen under the test's control.
+@MainActor
+private final class EditorGrowthRig {
+    let window: TestEditorWindow
+    let scrollView = AUPluginScrollView(frame: .zero)
+    var screen: NSRect?
+    private(set) var scheduledCount = 0
+    private var scheduled: [@Sendable () -> Void] = []
+
+    init(contentSize: NSSize, attached: Bool = true) {
+        window = TestEditorWindow.make(contentSize: contentSize)
+        screen = NSRect(x: 0, y: 0, width: 4000, height: 3000)
+        scrollView.frame = NSRect(origin: .zero, size: contentSize)
+        scrollView.autoresizingMask = [.width, .height]
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.scrollerStyle = .overlay
+        scrollView.documentView = NSView()
+        scrollView.scheduleAfter = { [unowned self] _, work in
+            self.scheduledCount += 1
+            self.scheduled.append(work)
+        }
+        scrollView.screenVisibleFrame = { [unowned self] _ in self.screen }
+        if attached {
+            attach()
+        }
+    }
+
+    func attach() {
+        window.contentView?.addSubview(scrollView)
+    }
+
+    /// Stands in for the 0.3 s growth delay elapsing.
+    func fireScheduled() {
+        let due = scheduled
+        scheduled = []
+        due.forEach { $0() }
+    }
+}
+
 final class PluckTests: XCTestCase {
 
     private func makeIsolatedDefaults() -> UserDefaults {
@@ -357,6 +419,12 @@ final class PluckTests: XCTestCase {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         return directory
+    }
+
+    private func makeSuiteDefaults() throws -> UserDefaults {
+        // A suite named by a path keeps its file in the temporary directory instead of ~/Library/Preferences
+        let suitePath = makeStateDirectory().appendingPathComponent("preferences").path
+        return try XCTUnwrap(UserDefaults(suiteName: suitePath))
     }
 
     @MainActor
@@ -1250,6 +1318,368 @@ final class PluckTests: XCTestCase {
         XCTAssertTrue(engine.buildDiagnosticsReport().contains("MIDI Forwarding: No Plugin MIDI Block"))
 
         engine.stopEngineSynchronouslyForTermination()
+    }
+
+    // MARK: - Editor Window Geometry
+
+    private func growthInputs(
+        window: NSRect,
+        visible: NSSize,
+        belowTitleBar: CGFloat,
+        minimum: NSSize,
+        screen: NSRect? = NSRect(x: 0, y: 25, width: 1920, height: 1055),
+        isFullScreen: Bool = false
+    ) -> EditorWindowGrowthInputs {
+        EditorWindowGrowthInputs(
+            windowFrame: window,
+            visibleSize: visible,
+            heightBelowTitleBar: belowTitleBar,
+            minimumSize: minimum,
+            screenVisibleFrame: screen,
+            isFullScreen: isFullScreen
+        )
+    }
+
+    func testWindowGrowthCoversTheLoggedHeightShortfallsInOneStep() {
+        // Helix Native: a 440 pt window with 400 pt below the title bar, 412.5 pt visible, 425 pt needed
+        let native = growthInputs(
+            window: NSRect(x: 100, y: 300, width: 1245, height: 440),
+            visible: NSSize(width: 954, height: 412.5),
+            belowTitleBar: 400,
+            minimum: NSSize(width: 954, height: 425)
+        )
+        XCTAssertEqual(EditorWindowGeometry.frameGrownToFitMinimum(native), NSRect(x: 100, y: 275, width: 1245, height: 465))
+
+        // Helix Stadium Native: a 600 pt window with 560 pt below the title bar, 580 pt visible, 600 pt needed
+        let stadium = growthInputs(
+            window: NSRect(x: 100, y: 300, width: 1144, height: 600),
+            visible: NSSize(width: 853, height: 580),
+            belowTitleBar: 560,
+            minimum: NSSize(width: 853, height: 600)
+        )
+        XCTAssertEqual(EditorWindowGeometry.frameGrownToFitMinimum(stadium), NSRect(x: 100, y: 260, width: 1144, height: 640))
+
+        var fits = stadium
+        fits.windowFrame = NSRect(x: 100, y: 260, width: 1144, height: 640)
+        fits.visibleSize = NSSize(width: 853, height: 600)
+        fits.heightBelowTitleBar = 600
+        XCTAssertNil(EditorWindowGeometry.frameGrownToFitMinimum(fits))
+
+        var fullScreen = stadium
+        fullScreen.isFullScreen = true
+        XCTAssertNil(EditorWindowGeometry.frameGrownToFitMinimum(fullScreen))
+    }
+
+    func testWindowGrowthStaysWithinAScreenThatDoesNotStartAtTheOrigin() {
+        // A display to the left of the main one, raised by 180 pt
+        let screen = NSRect(x: -1728, y: 180, width: 1728, height: 1050)
+
+        // Growing down would leave the screen, so the window moves up instead
+        let low = growthInputs(
+            window: NSRect(x: -1200, y: 200, width: 1144, height: 600),
+            visible: NSSize(width: 853, height: 560),
+            belowTitleBar: 560,
+            minimum: NSSize(width: 853, height: 600),
+            screen: screen
+        )
+        XCTAssertEqual(EditorWindowGeometry.frameGrownToFitMinimum(low), NSRect(x: -1200, y: 180, width: 1144, height: 640))
+
+        // Growing right would leave the screen, so the window moves left instead
+        let narrow = growthInputs(
+            window: NSRect(x: -900, y: 400, width: 800, height: 700),
+            visible: NSSize(width: 800, height: 660),
+            belowTitleBar: 660,
+            minimum: NSSize(width: 999.5, height: 600),
+            screen: screen
+        )
+        XCTAssertEqual(EditorWindowGeometry.frameGrownToFitMinimum(narrow), NSRect(x: -1000, y: 400, width: 1000, height: 700))
+    }
+
+    func testWindowGrowthOnAConstrainedScreenNeverShrinksOrMovesTheWindow() {
+        let shortfall = (visible: NSSize(width: 853, height: 560), minimum: NSSize(width: 853, height: 600))
+
+        // Only 20 of the missing 40 pt fit on the screen
+        let partial = growthInputs(
+            window: NSRect(x: 0, y: 0, width: 1144, height: 600),
+            visible: shortfall.visible,
+            belowTitleBar: 560,
+            minimum: shortfall.minimum,
+            screen: NSRect(x: 0, y: 0, width: 1440, height: 620)
+        )
+        XCTAssertEqual(EditorWindowGeometry.frameGrownToFitMinimum(partial), NSRect(x: 0, y: 0, width: 1144, height: 620))
+
+        // No room at all: the window stays where it is, even though part of it is off the screen
+        let full = growthInputs(
+            window: NSRect(x: 500, y: -100, width: 1144, height: 600),
+            visible: shortfall.visible,
+            belowTitleBar: 560,
+            minimum: shortfall.minimum,
+            screen: NSRect(x: 0, y: 0, width: 1440, height: 600)
+        )
+        XCTAssertNil(EditorWindowGeometry.frameGrownToFitMinimum(full))
+
+        // Wider than the screen already: the height grows, the width and x are left alone
+        let wide = growthInputs(
+            window: NSRect(x: 0, y: 100, width: 1144, height: 600),
+            visible: shortfall.visible,
+            belowTitleBar: 560,
+            minimum: shortfall.minimum,
+            screen: NSRect(x: 0, y: 0, width: 1024, height: 768)
+        )
+        XCTAssertEqual(EditorWindowGeometry.frameGrownToFitMinimum(wide), NSRect(x: 0, y: 60, width: 1144, height: 640))
+    }
+
+    func testFirstLaunchFitCountsTheTitleBarAndClampsToTheScreenButNotBelowTheMinimum() {
+        // Helix Native beside the sidebar: the area below a 40 pt title bar becomes 1325 x 656
+        XCTAssertEqual(
+            EditorWindowGeometry.frameFittedToPlugin(
+                windowFrame: NSRect(x: 200, y: 100, width: 1580, height: 800),
+                contentLayoutSize: NSSize(width: 1580, height: 760),
+                nativeSize: NSSize(width: 1034, height: 656),
+                minimumEditorSize: NSSize(width: 954, height: 425),
+                sidebarWidth: 291,
+                screenVisibleFrame: NSRect(x: 0, y: 25, width: 1920, height: 1055)
+            ),
+            NSRect(x: 200, y: 204, width: 1325, height: 696)
+        )
+
+        // Already there, within 2 pt
+        XCTAssertNil(
+            EditorWindowGeometry.frameFittedToPlugin(
+                windowFrame: NSRect(x: 200, y: 204, width: 1326, height: 696),
+                contentLayoutSize: NSSize(width: 1326, height: 656),
+                nativeSize: NSSize(width: 1034, height: 656),
+                minimumEditorSize: NSSize(width: 954, height: 425),
+                sidebarWidth: 291,
+                screenVisibleFrame: NSRect(x: 0, y: 25, width: 1920, height: 1055)
+            )
+        )
+
+        // Helix Stadium Native on a 1440 pt laptop: clamped to the screen's width
+        XCTAssertEqual(
+            EditorWindowGeometry.frameFittedToPlugin(
+                windowFrame: NSRect(x: 0, y: 75, width: 1440, height: 800),
+                contentLayoutSize: NSSize(width: 1440, height: 760),
+                nativeSize: NSSize(width: 1280, height: 720),
+                minimumEditorSize: NSSize(width: 853, height: 600),
+                sidebarWidth: 291,
+                screenVisibleFrame: NSRect(x: 0, y: 0, width: 1440, height: 875)
+            ),
+            NSRect(x: 0, y: 115, width: 1440, height: 760)
+        )
+
+        // A screen smaller than the minimum: the minimum wins, with and without the sidebar
+        let smallScreen = NSRect(x: 0, y: 0, width: 1024, height: 640)
+        for (sidebarWidth, expectedWidth) in [(CGFloat(291), CGFloat(1144)), (0, 1024)] {
+            XCTAssertEqual(
+                EditorWindowGeometry.frameFittedToPlugin(
+                    windowFrame: NSRect(x: 0, y: 0, width: 900, height: 500),
+                    contentLayoutSize: NSSize(width: 900, height: 460),
+                    nativeSize: NSSize(width: 1280, height: 720),
+                    minimumEditorSize: NSSize(width: 853, height: 600),
+                    sidebarWidth: sidebarWidth,
+                    screenVisibleFrame: smallScreen
+                ),
+                NSRect(x: 0, y: 0, width: expectedWidth, height: 640)
+            )
+        }
+    }
+
+    // MARK: - Editor Window Growth Scheduling
+
+    private static let stadiumMinimum = NSSize(width: 853, height: 600)
+    private static let shortContent = NSSize(width: 853, height: 560)
+
+    @MainActor
+    func testLayoutPassesScheduleOneWindowGrowthThatCoversTheShortfall() {
+        let rig = EditorGrowthRig(contentSize: Self.shortContent)
+        rig.scrollView.minimumDocumentSize = Self.stadiumMinimum
+        rig.scrollView.tile()
+        rig.scrollView.tile()
+        XCTAssertEqual(rig.scheduledCount, 1)
+
+        let before = rig.window.frame
+        rig.fireScheduled()
+        XCTAssertEqual(rig.window.frame.height, before.height + 40)
+        XCTAssertEqual(rig.window.frame.maxY, before.maxY)
+        XCTAssertEqual(rig.window.frame.width, before.width)
+
+        // The editor fits now, so later layout passes have nothing to schedule
+        rig.scrollView.tile()
+        XCTAssertEqual(rig.scheduledCount, 1)
+    }
+
+    @MainActor
+    func testWindowGrowthIsSkippedWhenTheShortfallIsGoneBeforeItFires() {
+        let rig = EditorGrowthRig(contentSize: Self.shortContent)
+        rig.scrollView.minimumDocumentSize = Self.stadiumMinimum
+        XCTAssertEqual(rig.scheduledCount, 1)
+
+        rig.window.setContentSize(NSSize(width: 900, height: 650))
+        let resized = rig.window.frame
+        rig.fireScheduled()
+        XCTAssertEqual(rig.window.frame, resized)
+        rig.scrollView.tile()
+        XCTAssertEqual(rig.scheduledCount, 1)
+    }
+
+    @MainActor
+    func testShortfallTheScreenCannotFitIsAttemptedOncePerGeometryAndStillScrolls() throws {
+        let rig = EditorGrowthRig(contentSize: Self.shortContent)
+        let original = rig.window.frame
+        rig.screen = original
+        rig.scrollView.minimumDocumentSize = Self.stadiumMinimum
+        XCTAssertEqual(rig.scheduledCount, 1)
+
+        // No room to grow: nothing changes, and repeated layout passes do not try again
+        rig.fireScheduled()
+        XCTAssertEqual(rig.window.frame, original)
+        for _ in 0..<5 {
+            rig.scrollView.tile()
+        }
+        XCTAssertEqual(rig.scheduledCount, 1)
+
+        // The editor keeps its minimum size and scrolls inside the smaller viewport
+        let document = try XCTUnwrap(rig.scrollView.documentView)
+        XCTAssertEqual(document.frame.size, Self.stadiumMinimum)
+        XCTAssertEqual(rig.scrollView.documentVisibleRect.height, 560)
+
+        // The screen gains 10 pt: one more attempt grows by what fits, then stops again
+        rig.screen = NSRect(x: original.minX, y: original.minY - 10, width: original.width, height: original.height + 10)
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: NSApp)
+        XCTAssertEqual(rig.scheduledCount, 2)
+        rig.fireScheduled()
+        XCTAssertEqual(rig.window.frame.height, original.height + 10)
+        rig.scrollView.tile()
+        XCTAssertEqual(rig.scheduledCount, 3)
+        rig.fireScheduled()
+        for _ in 0..<5 {
+            rig.scrollView.tile()
+        }
+        XCTAssertEqual(rig.scheduledCount, 3)
+        XCTAssertEqual(rig.window.frame.height, original.height + 10)
+
+        // Moved to a larger display: the rest of the shortfall is covered
+        rig.screen = NSRect(x: 0, y: 0, width: 4000, height: 3000)
+        NotificationCenter.default.post(name: NSWindow.didChangeScreenNotification, object: rig.window)
+        XCTAssertEqual(rig.scheduledCount, 4)
+        rig.fireScheduled()
+        XCTAssertEqual(rig.window.frame.height, original.height + 40)
+        XCTAssertEqual(rig.window.frame.maxY, original.maxY)
+        rig.scrollView.tile()
+        XCTAssertEqual(rig.scheduledCount, 4)
+    }
+
+    @MainActor
+    func testWindowGrowthWaitsForALiveResizeToEnd() {
+        let rig = EditorGrowthRig(contentSize: Self.shortContent)
+        let original = rig.window.frame
+        rig.scrollView.minimumDocumentSize = Self.stadiumMinimum
+        XCTAssertEqual(rig.scheduledCount, 1)
+
+        // The delay elapses mid-drag: the window is left to the user
+        rig.window.simulatesLiveResize = true
+        rig.fireScheduled()
+        XCTAssertEqual(rig.window.frame, original)
+        rig.scrollView.tile()
+        XCTAssertEqual(rig.scheduledCount, 1)
+
+        rig.window.simulatesLiveResize = false
+        rig.scrollView.viewDidEndLiveResize()
+        XCTAssertEqual(rig.scheduledCount, 2)
+        rig.fireScheduled()
+        XCTAssertEqual(rig.window.frame.height, original.height + 40)
+    }
+
+    @MainActor
+    func testWindowGrowthIsScheduledWhenTheEditorJoinsAWindow() {
+        let rig = EditorGrowthRig(contentSize: Self.shortContent, attached: false)
+        rig.scrollView.minimumDocumentSize = Self.stadiumMinimum
+        rig.scrollView.tile()
+        XCTAssertEqual(rig.scheduledCount, 0)
+
+        let original = rig.window.frame
+        rig.attach()
+        XCTAssertEqual(rig.scheduledCount, 1)
+        rig.fireScheduled()
+        XCTAssertEqual(rig.window.frame.height, original.height + 40)
+    }
+
+    // MARK: - Editor Window Fit
+
+    @MainActor
+    private func makeFitter(savedFrameNames: Set<String>) -> EditorWindowFitter {
+        let fitter = EditorWindowFitter(policy: EditorWindowFitPolicy(savedFrameNames: savedFrameNames))
+        fitter.minimumEditorSize = NSSize(width: 954, height: 425)
+        fitter.sidebarWidth = 291
+        fitter.animatesFit = false
+        fitter.screenVisibleFrame = { _ in NSRect(x: 0, y: 0, width: 4000, height: 3000) }
+        return fitter
+    }
+
+    @MainActor
+    func testFirstLaunchWindowIsFittedOnceWhicheverOfLoadAndAttachmentComesLast() {
+        let idealSize = NSSize(width: 1580, height: 760)
+        let nativeSize = NSSize(width: 1034, height: 656)
+
+        for editorLoadsBeforeAttachment in [true, false] {
+            let window = TestEditorWindow.make(contentSize: idealSize)
+            window.simulatedAutosaveName = "Main Window"
+            let fitter = makeFitter(savedFrameNames: ["Another Window"])
+            let top = window.frame.maxY
+
+            if editorLoadsBeforeAttachment {
+                fitter.editorDidLoad(nativeSize: nativeSize)
+                XCTAssertEqual(window.contentLayoutRect.size, idealSize)
+                // The sidebar was hidden while the editor waited for its window
+                fitter.sidebarWidth = 0
+                fitter.containerDidMove(to: window)
+                XCTAssertEqual(window.contentLayoutRect.size, nativeSize)
+            } else {
+                fitter.containerDidMove(to: window)
+                XCTAssertEqual(window.contentLayoutRect.size, idealSize)
+                fitter.editorDidLoad(nativeSize: nativeSize)
+                XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: 1325, height: 656))
+            }
+            XCTAssertEqual(window.frame.maxY, top)
+
+            // A reload later in the same launch keeps the size the user chose since
+            let userSize = NSSize(width: 1500, height: 700)
+            window.setContentSize(userSize)
+            fitter.editorWillLoad()
+            fitter.editorDidLoad(nativeSize: nativeSize)
+            fitter.containerDidMove(to: window)
+            XCTAssertEqual(window.contentLayoutRect.size, userSize)
+        }
+    }
+
+    @MainActor
+    func testRestoredWindowKeepsItsSizeWhenTheEditorLoads() {
+        let restoredSize = NSSize(width: 1300, height: 500)
+
+        for editorLoadsBeforeAttachment in [true, false] {
+            let window = TestEditorWindow.make(contentSize: restoredSize)
+            window.simulatedAutosaveName = "Main Window"
+            let fitter = makeFitter(savedFrameNames: ["Main Window"])
+
+            if editorLoadsBeforeAttachment {
+                fitter.editorDidLoad(nativeSize: NSSize(width: 1034, height: 656))
+                fitter.containerDidMove(to: window)
+            } else {
+                fitter.containerDidMove(to: window)
+                fitter.editorDidLoad(nativeSize: NSSize(width: 1034, height: 656))
+            }
+            XCTAssertEqual(window.contentLayoutRect.size, restoredSize)
+        }
+    }
+
+    @MainActor
+    func testSavedWindowFrameNamesAreReadFromDefaults() throws {
+        let defaults = try makeSuiteDefaults()
+        XCTAssertFalse(EditorWindowFitPolicy.savedFrameNames(in: defaults).contains("PluckTests Main Window"))
+
+        defaults.set("200 200 1580 800 0 0 1920 1080 " as Any, forKey: "NSWindow Frame PluckTests Main Window")
+        XCTAssertTrue(EditorWindowFitPolicy.savedFrameNames(in: defaults).contains("PluckTests Main Window"))
     }
 
     // MARK: - Opt-in Real Hardware Tests

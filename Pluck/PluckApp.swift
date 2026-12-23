@@ -16,6 +16,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     override init() {
+        // Read the saved window frames before the window exists and AppKit saves a new one.
+        _ = EditorWindowFitPolicy.shared
         let manager = Self.isTesting ? nil : AudioEngineManager(autoActivate: false)
         self.manager = manager
         self.updateController = Self.isTesting ? nil : UpdateController(audioManager: manager)
