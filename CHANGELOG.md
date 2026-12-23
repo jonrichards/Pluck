@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The title-bar part of the sidebar and divider no longer freezes during the sidebar slide.
+- **Clamped buffer sizes:** when the hardware accepts a different buffer size than requested, the ring buffer's target and latency cushion now use the accepted size at start, matching the size shown.
 
 ## [1.1] - 2026-12-21
 

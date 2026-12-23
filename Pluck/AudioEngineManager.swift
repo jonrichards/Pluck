@@ -251,9 +251,7 @@ final class LiveAudioBackend: AudioBackendControlling, @unchecked Sendable {
         let newEngine = AVAudioEngine()
         self.engine = newEngine
 
-        let prefill = AudioRingBuffer.targetLatencyFrames(for: bufferSize)
-        ringBuffer.setTargetBufferSize(bufferSize)
-        ringBuffer.reset(prefillFrames: prefill)
+        ringBuffer.prepareForStart(bufferSize: bufferSize)
 
         if let outputUnit = newEngine.outputNode.audioUnit {
             var deviceID = targetOutputDeviceID
@@ -620,7 +618,7 @@ private final class AudioQueueWorker: @unchecked Sendable {
             }
         }
 
-        applyHardwareBufferSize(snapshot: snapshot, targetOutputDeviceID: targetDeviceID)
+        let effectiveBufferSize = applyHardwareBufferSize(snapshot: snapshot, targetOutputDeviceID: targetDeviceID)
 
         let nominalOutRate = hardware.getNominalSampleRate(deviceID: targetDeviceID)
         let targetSampleRate: Float64 = (nominalOutRate > 0) ? nominalOutRate : ((output.sampleRate > 0) ? output.sampleRate : 48000.0)
@@ -656,7 +654,7 @@ private final class AudioQueueWorker: @unchecked Sendable {
                 targetSampleRate: targetSampleRate,
                 totalOutputChannels: totalOutputChannels,
                 subDeviceChannelCounts: subChannelCounts,
-                bufferSize: snapshot.bufferSize,
+                bufferSize: effectiveBufferSize,
                 ringBuffer: ringBuffer,
                 shouldStart: true
             )
@@ -688,7 +686,9 @@ private final class AudioQueueWorker: @unchecked Sendable {
         }
     }
 
-    private func applyHardwareBufferSize(snapshot: RoutingSnapshot, targetOutputDeviceID: AudioDeviceID?) {
+    /// Requests the snapshot's buffer size from the hardware and returns the size the output device accepted.
+    @discardableResult
+    private func applyHardwareBufferSize(snapshot: RoutingSnapshot, targetOutputDeviceID: AudioDeviceID?) -> UInt32 {
         let size = snapshot.bufferSize
         if let output = snapshot.output {
             if output.isMultiOutput {
@@ -716,8 +716,10 @@ private final class AudioQueueWorker: @unchecked Sendable {
                 Task { @MainActor in
                     owner?.applyClampedBufferSizeOnMain(actual)
                 }
+                return actual
             }
         }
+        return size
     }
 }
 
