@@ -28,6 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Resume prompt:** switching plugins while the engine is running prompts `Ctrl+Space` to resume again after the restart, also above the editor while the sidebar is hidden. Audio never restarts by itself.
 - **Engine errors with the sidebar hidden:** a failed start, a denied microphone permission, or a disconnected device now shows above the plugin editor, with buttons to show the sidebar or open Privacy Settings. Before, the error was only visible in the sidebar.
 - **Window growth:** a window too small for the editor's minimum grows once per geometry instead of retrying every 0.3 s when the screen has no room, is left alone in full screen, and is no longer shrunk or moved when it cannot grow.
+- **Failed start:** after a start that fails, changing a device, channel or buffer size no longer starts live audio or changes hardware buffer sizes. Only Start does.
 
 ## [1.1] - 2026-12-21
 

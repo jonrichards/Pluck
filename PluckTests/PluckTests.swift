@@ -845,6 +845,169 @@ final class PluckTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedStartDoesNotGoLiveOnALaterRoutingOrBufferChange() async throws {
+        let interface = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
+        let builtInMic = AudioDevice(deviceID: 11, name: "MacBook Pro Microphone", uid: "BuiltInMicrophoneDevice", inputChannels: 1, outputChannels: 0, sampleRate: 48000)
+        let hardware = MockAudioHardware(devices: [interface, builtInMic], defaultInputID: 10, defaultOutputID: 10)
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+        let manager = AudioEngineManager(hardware: hardware, backend: backend, microphonePermission: MockMicrophonePermission(), userDefaults: makeIsolatedDefaults(), stateDirectoryURL: makeStateDirectory())
+        manager.activate()
+        await waitUntil { manager.activeUnit != nil }
+
+        backend.shouldThrowOnStart = true
+        manager.startEngine()
+        await waitUntil { manager.engineState.isError }
+        XCTAssertEqual(backend.configureCount, 1)
+        let bufferSizesAfterFailure = hardware.bufferSizes
+
+        // The backend would start now, but nobody pressed Start again
+        backend.shouldThrowOnStart = false
+        manager.selectedInputChannel = 1
+        try await Task.sleep(nanoseconds: 300_000_000)
+        manager.selectedInputDevice = builtInMic
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(backend.configureCount, 1)
+        XCTAssertFalse(backend.isRunning)
+        XCTAssertFalse(manager.isRunning)
+
+        manager.selectedBufferSize = 512
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(hardware.bufferSizes, bufferSizesAfterFailure)
+
+        // Pressing Start is still what starts the engine
+        manager.startEngine()
+        await waitUntil { manager.isRunning }
+        XCTAssertEqual(backend.configureCount, 2)
+        manager.stopEngineSynchronouslyForTermination()
+    }
+
+    @MainActor
+    func testStartThatCannotLoadThePluginDoesNotGoLiveOnALaterRoutingChange() async throws {
+        let interface = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
+        let hardware = MockAudioHardware(devices: [interface], defaultInputID: 10, defaultOutputID: 10)
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        let manager = AudioEngineManager(hardware: hardware, backend: backend, microphonePermission: MockMicrophonePermission(), userDefaults: makeIsolatedDefaults(), stateDirectoryURL: makeStateDirectory())
+        manager.activate()
+        await waitUntil { manager.engineState.isError }
+
+        // Start retries the load, which fails again
+        manager.startEngine()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(manager.activeUnit)
+
+        // The plugin would load now, but nobody pressed Start again
+        backend.returnsStandInUnit = true
+        manager.selectedInputChannel = 1
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(backend.configureCount, 0)
+        XCTAssertFalse(backend.isRunning)
+        XCTAssertFalse(manager.isRunning)
+    }
+
+    @MainActor
+    func testStartWithoutDevicesDoesNotGoLiveWhenDevicesAreSelectedLater() async throws {
+        let interface = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
+        let hardware = MockAudioHardware(devices: [])
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+        let manager = AudioEngineManager(hardware: hardware, backend: backend, microphonePermission: MockMicrophonePermission(), userDefaults: makeIsolatedDefaults(), stateDirectoryURL: makeStateDirectory())
+        manager.activate()
+        await waitUntil { manager.activeUnit != nil }
+
+        manager.startEngine()
+        await waitUntil { manager.engineState.isError }
+        XCTAssertEqual(manager.statusMessage, "Input or output device not selected.")
+
+        manager.selectedInputDevice = interface
+        manager.selectedOutputDevice = interface
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(backend.configureCount, 0)
+        XCTAssertFalse(backend.isRunning)
+        XCTAssertFalse(manager.isRunning)
+    }
+
+    @MainActor
+    func testRoutingChangeDuringAStartThatThenFailsEndsInAnErrorWithoutStartingAudio() async throws {
+        let interface = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
+        let hardware = MockAudioHardware(devices: [interface], defaultInputID: 10, defaultOutputID: 10)
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+        let manager = AudioEngineManager(hardware: hardware, backend: backend, microphonePermission: MockMicrophonePermission(), userDefaults: makeIsolatedDefaults(), stateDirectoryURL: makeStateDirectory())
+        manager.activate()
+        await waitUntil { manager.activeUnit != nil }
+
+        // Hold the start inside the backend, where it is going to fail
+        let gate = DispatchSemaphore(value: 0)
+        backend.configureGate = gate
+        backend.shouldThrowOnStart = true
+        manager.startEngine()
+        await waitUntil { backend.isConfiguring }
+
+        // The routing change is queued behind the start
+        manager.selectedInputChannel = 1
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(manager.engineState, .starting)
+        backend.configureGate = nil
+        gate.signal()
+
+        await waitUntil { manager.engineState.isError }
+        XCTAssertFalse(manager.isBusy)
+        XCTAssertEqual(manager.statusMessage, "Start failed: Simulated start error")
+
+        // The queued change must not have tried again
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(backend.configureCount, 1)
+        XCTAssertFalse(backend.isRunning)
+        XCTAssertTrue(manager.engineState.isError)
+
+        // Pressing Start is still what starts the engine
+        backend.shouldThrowOnStart = false
+        manager.startEngine()
+        await waitUntil { manager.isRunning }
+        XCTAssertEqual(backend.configureCount, 2)
+        manager.stopEngineSynchronouslyForTermination()
+    }
+
+    @MainActor
+    func testRoutingChangeAfterAFailedStartDoesNotReplaceANewerError() async throws {
+        final class RevocablePermission: MicrophonePermissionProviding, @unchecked Sendable {
+            private let lock = NSLock()
+            private var denied = false
+            func revoke() { lock.withLock { denied = true } }
+            func authorizationStatus() -> AVAuthorizationStatus { lock.withLock { denied ? .denied : .authorized } }
+            func requestAccess(completion: @escaping @Sendable (Bool) -> Void) { completion(authorizationStatus() == .authorized) }
+        }
+        let interface = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
+        let hardware = MockAudioHardware(devices: [interface], defaultInputID: 10, defaultOutputID: 10)
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+        let permission = RevocablePermission()
+        let manager = AudioEngineManager(hardware: hardware, backend: backend, microphonePermission: permission, userDefaults: makeIsolatedDefaults(), stateDirectoryURL: makeStateDirectory())
+        manager.activate()
+        await waitUntil { manager.activeUnit != nil }
+
+        backend.shouldThrowOnStart = true
+        manager.startEngine()
+        await waitUntil { manager.engineState.isError }
+
+        // The next attempt is refused before it reaches the audio queue
+        permission.revoke()
+        manager.startEngine()
+        XCTAssertEqual(manager.statusMessage, "Microphone access denied in System Settings.")
+
+        manager.selectedInputChannel = 1
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertEqual(manager.statusMessage, "Microphone access denied in System Settings.")
+        XCTAssertEqual(backend.configureCount, 1)
+    }
+
+    @MainActor
     func testUSBDisconnectStopsEngineInsteadOfBuiltInMic() async {
         let usb = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
         let builtInMic = AudioDevice(deviceID: 11, name: "MacBook Pro Microphone", uid: "BuiltInMicrophoneDevice", inputChannels: 1, outputChannels: 0, sampleRate: 48000)
