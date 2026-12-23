@@ -414,7 +414,17 @@ private final class AudioQueueWorker: @unchecked Sendable {
     private var privateAggregateID: AudioDeviceID? = nil
     private var activeUnit: AVAudioUnit? = nil
     private var activePlugin: SupportedPlugin? = nil
+    private var liveLatencyContext: LatencyContext? = nil
     private weak var owner: AudioEngineManager?
+
+    /// What the round-trip latency estimate of the running stream is computed from.
+    private struct LatencyContext {
+        let inputDeviceID: AudioDeviceID
+        let outputDeviceID: AudioDeviceID
+        let sampleRate: Float64
+        /// The ring buffer's cushion, which is only established when the stream starts.
+        let ringFrames: UInt32
+    }
 
     init(
         owner: AudioEngineManager,
@@ -478,7 +488,26 @@ private final class AudioQueueWorker: @unchecked Sendable {
         audioQueue.async { [weak self] in
             guard let self = self, self.desiredRunning else { return }
             self.applyHardwareBufferSize(snapshot: snapshot, targetOutputDeviceID: self.privateAggregateID ?? snapshot.output?.deviceID)
+
+            guard let context = self.liveLatencyContext else { return }
+            let latency = self.estimatedLatencyMs(for: context, fallbackBufferSize: snapshot.bufferSize)
+            let version = self.configVersion
+            let owner = self.owner
+            Task { @MainActor in
+                owner?.handleLatencyChangedOnMain(version: version, latencyMs: latency.total, pluginLatencyMs: latency.plugin)
+            }
         }
+    }
+
+    private func estimatedLatencyMs(for context: LatencyContext, fallbackBufferSize: UInt32) -> (total: Double, plugin: Double) {
+        let inLatency = hardware.getDeviceLatencyFrames(deviceID: context.inputDeviceID, isInput: true)
+        let outLatency = hardware.getDeviceLatencyFrames(deviceID: context.outputDeviceID, isInput: false)
+        let effectiveOutBuf = hardware.getBufferSize(deviceID: context.outputDeviceID)
+        let activeBuf = effectiveOutBuf > 0 ? effectiveOutBuf : fallbackBufferSize
+        let totalFrames = Double(inLatency + outLatency + activeBuf + activeBuf + context.ringFrames)
+        let hardwareLatencyMs = (totalFrames / context.sampleRate) * 1000.0
+        let auLatencyMs = max(0.0, (activeUnit?.auAudioUnit.latency ?? 0.0) * 1000.0)
+        return (hardwareLatencyMs + auLatencyMs, auLatencyMs)
     }
 
     func stop(version: Int) {
@@ -509,6 +538,7 @@ private final class AudioQueueWorker: @unchecked Sendable {
 
     private func teardownHardware() {
         midiManager.detachAudioUnitSink()
+        liveLatencyContext = nil
         backend.stopAll()
         if let aggID = privateAggregateID {
             hardware.destroyAggregateDevice(aggID)
@@ -661,19 +691,18 @@ private final class AudioQueueWorker: @unchecked Sendable {
 
             midiManager.attachAudioUnitSink(backend.midiScheduleBlock(for: activeUnit))
 
-            let inLatency = hardware.getDeviceLatencyFrames(deviceID: input.deviceID, isInput: true)
-            let outLatency = hardware.getDeviceLatencyFrames(deviceID: targetDeviceID, isInput: false)
-            let effectiveOutBuf = hardware.getBufferSize(deviceID: targetDeviceID)
-            let activeBuf = effectiveOutBuf > 0 ? effectiveOutBuf : snapshot.bufferSize
-            let ringFrames = UInt32(AudioRingBuffer.targetLatencyFrames(for: activeBuf))
-            let totalFrames = Double(inLatency + outLatency + activeBuf + activeBuf + ringFrames)
-            let hardwareLatencyMs = (totalFrames / targetSampleRate) * 1000.0
-            let auLatencyMs = max(0.0, (activeUnit?.auAudioUnit.latency ?? 0.0) * 1000.0)
-            let totalLatencyMs = hardwareLatencyMs + auLatencyMs
+            let context = LatencyContext(
+                inputDeviceID: input.deviceID,
+                outputDeviceID: targetDeviceID,
+                sampleRate: targetSampleRate,
+                ringFrames: UInt32(AudioRingBuffer.targetLatencyFrames(for: effectiveBufferSize))
+            )
+            liveLatencyContext = context
+            let latency = estimatedLatencyMs(for: context, fallbackBufferSize: effectiveBufferSize)
 
             let owner = self.owner
             Task { @MainActor in
-                owner?.handleEngineStartedOnMain(version: version, latencyMs: totalLatencyMs, pluginLatencyMs: auLatencyMs)
+                owner?.handleEngineStartedOnMain(version: version, latencyMs: latency.total, pluginLatencyMs: latency.plugin)
             }
         } catch {
             logger.error("Failed to start audio engine: \(error.localizedDescription, privacy: .public)")
@@ -1336,6 +1365,12 @@ public final class AudioEngineManager: ObservableObject {
         estimatedRoundTripLatencyMs = nil
         pluginLatencyMs = nil
         engineState = .error(message)
+    }
+
+    fileprivate func handleLatencyChangedOnMain(version: Int, latencyMs: Double, pluginLatencyMs: Double) {
+        guard latestPublishedVersion == version, isRunning else { return }
+        estimatedRoundTripLatencyMs = latencyMs
+        self.pluginLatencyMs = pluginLatencyMs
     }
 
     fileprivate func applyClampedBufferSizeOnMain(_ actual: UInt32) {

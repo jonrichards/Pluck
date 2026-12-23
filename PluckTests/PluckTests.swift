@@ -654,6 +654,34 @@ final class PluckTests: XCTestCase {
         rig.manager.stopEngineSynchronouslyForTermination()
     }
 
+    @MainActor
+    func testLatencyReadoutFollowsABufferSizeChangeWhileRunning() async throws {
+        let rig = await makeBufferRig()
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+        let atStart = try XCTUnwrap(rig.manager.estimatedRoundTripLatencyMs)
+        XCTAssertEqual(atStart, expectedLatencyMs(hardware: rig.hardware, bufferSize: 128, ringFrames: 512), accuracy: 0.001)
+
+        // Both hardware buffers grow; the ring buffer keeps the cushion it was started with
+        rig.manager.selectedBufferSize = 512
+        await waitUntil { rig.manager.estimatedRoundTripLatencyMs != atStart }
+        let at512 = try XCTUnwrap(rig.manager.estimatedRoundTripLatencyMs)
+        XCTAssertEqual(at512, expectedLatencyMs(hardware: rig.hardware, bufferSize: 512, ringFrames: 512), accuracy: 0.001)
+
+        // The hardware accepts 256 when 64 is requested, and the readout uses what it accepted
+        rig.hardware.minimumBufferSize = 256
+        rig.manager.selectedBufferSize = 64
+        await waitUntil { rig.manager.selectedBufferSize == 256 && rig.manager.estimatedRoundTripLatencyMs != at512 }
+        let at256 = try XCTUnwrap(rig.manager.estimatedRoundTripLatencyMs)
+        XCTAssertEqual(at256, expectedLatencyMs(hardware: rig.hardware, bufferSize: 256, ringFrames: 512), accuracy: 0.001)
+
+        // Stopped: a buffer change publishes no latency
+        rig.manager.stopEngine()
+        rig.manager.selectedBufferSize = 512
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(rig.manager.estimatedRoundTripLatencyMs)
+    }
+
     func testRingBufferStartPreparationSetsTargetAndCushionFromOneSize() {
         let ring = AudioRingBuffer()
         ring.prepareForStart(bufferSize: 512)
