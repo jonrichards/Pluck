@@ -331,8 +331,8 @@ private final class EditorContainerView: NSView {
     }
 }
 
-/// Hosts an `AVAudioUnit`'s native Cocoa `NSViewController` inside SwiftUI without
-/// letting fixed-size out-of-process AU views overflow or displace surrounding layout.
+/// Hosts an `AVAudioUnit`'s native Cocoa `NSViewController` inside SwiftUI, scrolling the
+/// editor when the window shows less than the plugin's minimum editor size.
 public struct AUViewRepresentable: NSViewControllerRepresentable {
     public let audioUnit: AVAudioUnit?
     /// Smallest size the editor is laid out at; below it the editor scrolls instead of shrinking.
