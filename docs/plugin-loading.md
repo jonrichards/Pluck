@@ -28,8 +28,8 @@ Each variant ran on macOS 27.2 with Helix Native 3.82 and Helix Stadium Native 1
 ## Decision
 
 1. **Load plugins in-process,** so the editor resizes in the same pass as Pluck's layout.
-2. **Load only one Line 6 plugin per Pluck process.** A process remembers the first plugin it loaded (`AudioEngineManager.pluginLoadedInProcess`). Classes from a loaded bundle can't be unloaded, so there is no way to flush the first plugin's classes and load the other into the same process.
-3. **Switching to the other plugin relaunches Pluck.** `selectPlugin(_:)` saves the current preset and the new selection, then calls `relaunchHandler`. The app delegate starts a detached shell that waits for Pluck to exit and reopens it, so the two instances never run at once or compete for the audio devices. The new instance loads the newly selected plugin. Without a handler (in unit tests, for example), switching happens in place.
+2. **Load only one Line 6 plugin per Pluck process.** A process is reserved for the first plugin it attempts to load (`PluginProcessGuard`, exposed as `AudioEngineManager.pluginReservedForProcess`), even when that load fails, and the guard refuses to instantiate any other. Classes from a loaded bundle can't be unloaded, so there is no way to flush the first plugin's classes and load the other into the same process.
+3. **Switching to the other plugin relaunches Pluck.** `selectPlugin(_:)` stops the engine, saves the current preset and the new selection, then calls `relaunchHandler`. The app delegate starts a detached shell that waits for Pluck to exit and reopens it, so the two instances never run at once or compete for the audio devices. The new instance loads the newly selected plugin. Without a handler, or when the relaunch can't be scheduled, the switch is refused and the previous selection is restored.
 
 ## Consequences
 

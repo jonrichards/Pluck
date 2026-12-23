@@ -188,8 +188,8 @@ final class LiveAudioBackend: AudioBackendControlling, @unchecked Sendable {
     func instantiateAudioUnit(_ desc: AudioComponentDescription, completion: @escaping @Sendable (AVAudioUnit?, Error?) -> Void) {
         // In-process, so the editor resizes in step with Pluck's own layout (an out-of-process
         // editor is a remote view that can't keep up with the sidebar slide). Helix Native and
-        // Helix Stadium Native share Objective-C class names, so only one of them is ever loaded
-        // per process: switching to the other relaunches Pluck (see `relaunchHandler`).
+        // Helix Stadium Native share Objective-C class names, so `PluginProcessGuard` lets only
+        // one of them reach this call per process: switching to the other relaunches Pluck.
         AVAudioUnit.instantiate(with: desc, options: [], completionHandler: completion)
     }
 
@@ -401,11 +401,67 @@ private struct UncheckedSendable<Value>: @unchecked Sendable {
     let value: Value
 }
 
+/// Error reported when a plugin may not load because this process is reserved for another one.
+struct PluginProcessReservedError: LocalizedError {
+    let reserved: SupportedPlugin
+    let requested: SupportedPlugin
+
+    var errorDescription: String? {
+        "Pluck has already loaded \(reserved.displayName) and must restart to load \(requested.displayName)."
+    }
+}
+
+/// Reserves this process for the first Line 6 plugin it attempts to load and refuses any other.
+/// The reservation is never released, even when the load fails or its completion arrives late.
+final class PluginProcessGuard: @unchecked Sendable {
+    typealias Loader = (AudioComponentDescription, @escaping @Sendable (AVAudioUnit?, Error?) -> Void) -> Void
+
+    /// The reservation shared by the app's production loader.
+    static let shared = PluginProcessGuard()
+
+    private let lock = NSLock()
+    private var reserved: SupportedPlugin?
+
+    /// The plugin this process is reserved for, or nil before the first load attempt.
+    var reservedPlugin: SupportedPlugin? {
+        lock.lock()
+        defer { lock.unlock() }
+        return reserved
+    }
+
+    /// Reserves this process for `plugin`, returning false when another plugin already holds it.
+    @discardableResult
+    func reserve(_ plugin: SupportedPlugin) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let reserved, reserved != plugin {
+            return false
+        }
+        reserved = plugin
+        return true
+    }
+
+    /// Instantiates `plugin` through `loader` once this process is reserved for it.
+    /// Fails without calling `loader` when another plugin holds the reservation.
+    func instantiate(
+        _ plugin: SupportedPlugin,
+        using loader: Loader,
+        completion: @escaping @Sendable (AVAudioUnit?, Error?) -> Void
+    ) {
+        guard reserve(plugin) else {
+            completion(nil, PluginProcessReservedError(reserved: reservedPlugin ?? plugin, requested: plugin))
+            return
+        }
+        loader(plugin.componentDescription, completion)
+    }
+}
+
 /// Serializes all hardware, CoreAudio aggregate, and `AVAudioEngine` mutations onto `audioQueue`.
 private final class AudioQueueWorker: @unchecked Sendable {
     let audioQueue = DispatchQueue(label: "pl.tepper.pluck.audioQueue", qos: .userInitiated)
     private let hardware: AudioHardwareProviding
     private let backend: AudioBackendControlling
+    private let pluginGuard: PluginProcessGuard
     private let ringBuffer: AudioRingBuffer
     private let midiManager: MIDIManager
     private let logger = Logger(subsystem: "pl.tepper.Pluck", category: "AudioEngine")
@@ -422,12 +478,14 @@ private final class AudioQueueWorker: @unchecked Sendable {
         owner: AudioEngineManager,
         hardware: AudioHardwareProviding,
         backend: AudioBackendControlling,
+        pluginGuard: PluginProcessGuard,
         ringBuffer: AudioRingBuffer,
         midiManager: MIDIManager
     ) {
         self.owner = owner
         self.hardware = hardware
         self.backend = backend
+        self.pluginGuard = pluginGuard
         self.ringBuffer = ringBuffer
         self.midiManager = midiManager
     }
@@ -547,7 +605,10 @@ private final class AudioQueueWorker: @unchecked Sendable {
             return
         }
 
-        backend.instantiateAudioUnit(desc) { [weak self] audioUnit, error in
+        let backend = self.backend
+        pluginGuard.instantiate(plugin, using: { desc, completion in
+            backend.instantiateAudioUnit(desc, completion: completion)
+        }) { [weak self] audioUnit, error in
             guard let self = self else { return }
             // Boxing is safe because AVAudioUnit is Sendable; SDKs before macOS 27 just do not declare it.
             let loaded = UncheckedSendable(value: audioUnit)
@@ -747,24 +808,32 @@ public final class AudioEngineManager: ObservableObject {
     @Published public private(set) var selectedPlugin: SupportedPlugin = .helixNative
     @Published public private(set) var loadedPlugin: SupportedPlugin? = nil
 
-    /// The plugin whose code this process has loaded. Plugins load in-process and Helix Native
-    /// and Helix Stadium Native define the same Objective-C classes, which can't be unloaded,
-    /// so a process must never load the other one.
-    public private(set) var pluginLoadedInProcess: SupportedPlugin? = nil
+    /// The plugin this process is reserved for: the first one it attempted to load. Plugins load
+    /// in-process and Helix Native and Helix Stadium Native define the same Objective-C classes,
+    /// which can't be unloaded, so a process must never load the other one.
+    public var pluginReservedForProcess: SupportedPlugin? { pluginGuard.reservedPlugin }
 
-    /// Called instead of switching in place when the requested plugin differs from the one this
-    /// process has loaded. The new selection and the current plugin's state are saved first;
-    /// the handler relaunches Pluck, which then loads the new plugin. When nil, switching
-    /// happens in place.
-    public var relaunchHandler: (@MainActor () -> Void)? = nil
+    /// Called to switch to a plugin other than the one this process is reserved for. The new
+    /// selection and the current plugin's state are saved first; the handler schedules a relaunch
+    /// of Pluck and returns whether it could. When it is nil or returns false, the switch is
+    /// refused and the previous selection is restored.
+    public var relaunchHandler: (@MainActor () -> Bool)? = nil
+
+    /// Whether a relaunch into another plugin has been scheduled and Pluck is about to quit.
+    public var isRelaunching: Bool { pendingRelaunch != nil }
     @Published public private(set) var availableDevices: [AudioDevice] = []
     @Published public private(set) var micPermissionDenied: Bool = false
     @Published public private(set) var estimatedRoundTripLatencyMs: Double? = nil
     @Published public private(set) var pluginLatencyMs: Double? = nil
 
     public var isRunning: Bool { engineState == .running }
-    public var isBusy: Bool { engineState.isLoadingPlugin || engineState == .starting }
-    public var statusMessage: String { engineState.statusText }
+    public var isBusy: Bool { engineState.isLoadingPlugin || engineState == .starting || isRelaunching }
+    public var statusMessage: String {
+        if let pending = pendingRelaunch {
+            return "Restarting to load \(pending.plugin.displayName)..."
+        }
+        return engineState.statusText
+    }
     public var hasAnySupportedPlugin: Bool { !availablePlugins.isEmpty }
     public var canSwitchPlugins: Bool { availablePlugins.count > 1 }
     public var windowTitle: String {
@@ -850,6 +919,12 @@ public final class AudioEngineManager: ObservableObject {
         static let selectedPlugin = "pluck.selectedPlugin"
     }
 
+    private struct PendingRelaunch {
+        let plugin: SupportedPlugin
+        let previousPlugin: SupportedPlugin
+        let previousSavedRawValue: String?
+    }
+
     private let hardware: AudioHardwareProviding
     private let userDefaults: UserDefaults
     private let fileManager: FileManager
@@ -862,11 +937,13 @@ public final class AudioEngineManager: ObservableObject {
             owner: self,
             hardware: hardware,
             backend: backendInstance,
+            pluginGuard: pluginGuard,
             ringBuffer: ringBuffer,
             midiManager: midiManager
         )
     }()
     private let backendInstance: AudioBackendControlling
+    private let pluginGuard: PluginProcessGuard
     private let microphonePermission: MicrophonePermissionProviding
 
     /// Test hook called after each engine-start callback from the worker, including stale ones.
@@ -878,6 +955,7 @@ public final class AudioEngineManager: ObservableObject {
     private var latestPublishedVersion: Int = 0
     private var pluginLoadGeneration: Int = 0
     private var pendingReconfigWorkItem: DispatchWorkItem?
+    @Published private var pendingRelaunch: PendingRelaunch? = nil
     private var meterTimer: Timer?
     private var activityToken: NSObjectProtocol? = nil
     private var deviceListenerToken: DeviceListenerToken?
@@ -887,6 +965,7 @@ public final class AudioEngineManager: ObservableObject {
         self.init(
             hardware: SystemAudioHardware(),
             backend: nil,
+            pluginGuard: .shared,
             midiHardware: SystemMIDIHardware(),
             userDefaults: .standard,
             fileManager: .default,
@@ -900,6 +979,7 @@ public final class AudioEngineManager: ObservableObject {
     init(
         hardware: AudioHardwareProviding,
         backend: AudioBackendControlling?,
+        pluginGuard: PluginProcessGuard = PluginProcessGuard(),
         microphonePermission: MicrophonePermissionProviding = SystemMicrophonePermission(),
         midiHardware: MIDIHardwareProviding = NoOpMIDIHardware(),
         userDefaults: UserDefaults = .standard,
@@ -909,6 +989,7 @@ public final class AudioEngineManager: ObservableObject {
     ) {
         self.hardware = hardware
         self.backendInstance = backend ?? LiveAudioBackend()
+        self.pluginGuard = pluginGuard
         self.microphonePermission = microphonePermission
         self.midiManager = MIDIManager(hardware: midiHardware, userDefaults: userDefaults)
         self.userDefaults = userDefaults
@@ -1033,8 +1114,13 @@ public final class AudioEngineManager: ObservableObject {
     /// Switches to the requested Line 6 plugin, saving and unloading the current AU safely.
     /// If the engine is currently running, it stops first so the user can resume deliberately.
     public func selectPlugin(_ plugin: SupportedPlugin) {
-        guard availablePlugins.contains(plugin) else { return }
+        guard availablePlugins.contains(plugin), !isRelaunching else { return }
         if plugin == selectedPlugin && activeUnit != nil && !engineState.isError {
+            return
+        }
+
+        guard pluginGuard.reserve(plugin) else {
+            relaunch(into: plugin)
             return
         }
 
@@ -1044,14 +1130,6 @@ public final class AudioEngineManager: ObservableObject {
 
         // Persist the currently loaded unit's state BEFORE mutating selection or tearing down.
         savePluginState()
-
-        if let loaded = pluginLoadedInProcess, loaded != plugin, let relaunch = relaunchHandler {
-            selectedPlugin = plugin
-            userDefaults.set(plugin.rawValue, forKey: Keys.selectedPlugin)
-            logger.info("Relaunching to switch from \(loaded.displayName, privacy: .public) to \(plugin.displayName, privacy: .public)")
-            relaunch()
-            return
-        }
 
         stopMeterTimer()
         endActivityAssertion()
@@ -1083,6 +1161,45 @@ public final class AudioEngineManager: ObservableObject {
         }
     }
 
+    /// Stops the engine and asks `relaunchHandler` for a new process to load `plugin` in,
+    /// because this process is reserved for another plugin.
+    private func relaunch(into plugin: SupportedPlugin) {
+        // Stopping also persists the loaded unit's state before the selection changes.
+        stopEngine()
+
+        guard let scheduleRelaunch = relaunchHandler else {
+            logger.error("Cannot switch to \(plugin.displayName, privacy: .public): no relaunch handler is set.")
+            engineState = .error(Self.relaunchFailureMessage(for: plugin))
+            return
+        }
+
+        pendingRelaunch = PendingRelaunch(
+            plugin: plugin,
+            previousPlugin: selectedPlugin,
+            previousSavedRawValue: userDefaults.string(forKey: Keys.selectedPlugin)
+        )
+        selectedPlugin = plugin
+        userDefaults.set(plugin.rawValue, forKey: Keys.selectedPlugin)
+        logger.info("Relaunching to switch to \(plugin.displayName, privacy: .public)")
+        if !scheduleRelaunch() {
+            abandonRelaunch()
+        }
+    }
+
+    /// Restores the selection and saved preference from before a relaunch that did not happen.
+    private func abandonRelaunch() {
+        guard let pending = pendingRelaunch else { return }
+        pendingRelaunch = nil
+        selectedPlugin = pending.previousPlugin
+        userDefaults.set(pending.previousSavedRawValue, forKey: Keys.selectedPlugin)
+        logger.error("Could not relaunch to switch to \(pending.plugin.displayName, privacy: .public).")
+        engineState = .error(Self.relaunchFailureMessage(for: pending.plugin))
+    }
+
+    private static func relaunchFailureMessage(for plugin: SupportedPlugin) -> String {
+        "Could not restart Pluck to switch to \(plugin.displayName)."
+    }
+
     /// Re-attempts loading the currently selected plugin (e.g. after a load failure).
     public func retryLoadingPlugin() {
         rescanPlugins()
@@ -1092,6 +1209,7 @@ public final class AudioEngineManager: ObservableObject {
 
     /// Rescans installed supported plugins and loads one if none is currently active.
     public func rescanPlugins() {
+        guard !isRelaunching else { return }
         let hadNoPlugins = availablePlugins.isEmpty
         let detected = Self.detectAvailablePlugins(using: backendInstance)
         availablePlugins = detected
@@ -1109,6 +1227,10 @@ public final class AudioEngineManager: ObservableObject {
                savedRawValue: userDefaults.string(forKey: Keys.selectedPlugin),
                hasLegacyHelixPreset: legacyHelixPresetExists()
            ) {
+            if let reserved = pluginGuard.reservedPlugin, reserved != fallback {
+                relaunch(into: fallback)
+                return
+            }
             selectedPlugin = fallback
         }
 
@@ -1168,6 +1290,7 @@ public final class AudioEngineManager: ObservableObject {
         pluginLoadGeneration += 1
         let generation = pluginLoadGeneration
         let targetPlugin = selectedPlugin
+        pluginGuard.reserve(targetPlugin)
         engineState = .loadingPlugin(targetPlugin)
         currentWorker.activatePassively(plugin: targetPlugin, loadGeneration: generation)
     }
@@ -1197,7 +1320,7 @@ public final class AudioEngineManager: ObservableObject {
     }
 
     public func startEngine() {
-        guard !isRunning, !engineState.isLoadingPlugin else { return }
+        guard !isRunning, !engineState.isLoadingPlugin, !isRelaunching else { return }
         activate()
 
         checkAndRequestMicrophoneAccess { [weak self] granted in
@@ -1307,9 +1430,6 @@ public final class AudioEngineManager: ObservableObject {
         stoppedFromLive: Bool
     ) {
         guard pluginLoadGeneration == generation else { return }
-        if pluginLoadedInProcess == nil {
-            pluginLoadedInProcess = plugin
-        }
         restorePluginState(to: unit, for: plugin)
         loadedPlugin = plugin
         activeUnit = unit
@@ -1407,7 +1527,7 @@ public final class AudioEngineManager: ObservableObject {
     }
 
     private func scheduleReconfigurationIfNeeded() {
-        guard isActivated else { return }
+        guard isActivated, !isRelaunching else { return }
         pendingReconfigWorkItem?.cancel()
 
         let snapshot = currentSnapshot()
