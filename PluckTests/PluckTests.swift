@@ -1,6 +1,8 @@
 import XCTest
 import AVFoundation
+import AudioToolbox
 import CoreAudio
+import CoreMIDI
 @testable import Pluck
 
 // MARK: - Test Mocks
@@ -114,7 +116,7 @@ private final class MockAudioHardware: AudioHardwareProviding, @unchecked Sendab
 private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendable {
     private let lock = NSLock()
     private var _activeEngineID: ObjectIdentifier? = nil
-    private var _componentAvailable = false
+    private var _availableSubTypes: Set<OSType> = []
     private var _configureCount = 0
     private var _stopCount = 0
     private var _isRunning = false
@@ -127,9 +129,20 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
         set { lock.withLock { _activeEngineID = newValue } }
     }
 
+    var availableSubTypes: Set<OSType> {
+        get { lock.withLock { _availableSubTypes } }
+        set { lock.withLock { _availableSubTypes = newValue } }
+    }
+
     var componentAvailable: Bool {
-        get { lock.withLock { _componentAvailable } }
-        set { lock.withLock { _componentAvailable = newValue } }
+        get { lock.withLock { !_availableSubTypes.isEmpty } }
+        set {
+            lock.withLock {
+                _availableSubTypes = newValue
+                    ? Set(SupportedPlugin.allCases.map { $0.componentDescription.componentSubType })
+                    : []
+            }
+        }
     }
 
     var configureCount: Int {
@@ -158,11 +171,33 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
         set { lock.withLock { _configureGate = newValue } }
     }
 
+    /// When true, instantiation succeeds with a stand-in Apple effect instead of failing.
+    var returnsStandInUnit: Bool {
+        get { lock.withLock { _returnsStandInUnit } }
+        set { lock.withLock { _returnsStandInUnit = newValue } }
+    }
+    private var _returnsStandInUnit = false
+
+    /// Optional MIDI schedule block returned by `midiScheduleBlock(for:)` in tests.
+    var customMIDIScheduleBlock: AUScheduleMIDIEventBlock? {
+        get { lock.withLock { _customMIDIScheduleBlock } }
+        set { lock.withLock { _customMIDIScheduleBlock = newValue } }
+    }
+    private var _customMIDIScheduleBlock: AUScheduleMIDIEventBlock? = nil
+
+    func midiScheduleBlock(for audioUnit: AVAudioUnit?) -> AUScheduleMIDIEventBlock? {
+        lock.withLock { _customMIDIScheduleBlock }
+    }
+
     func isComponentAvailable(_ desc: AudioComponentDescription) -> Bool {
-        lock.withLock { _componentAvailable }
+        lock.withLock { _availableSubTypes.contains(desc.componentSubType) }
     }
 
     func instantiateAudioUnit(_ desc: AudioComponentDescription, completion: @escaping @Sendable (AVAudioUnit?, Error?) -> Void) {
+        if returnsStandInUnit {
+            completion(AVAudioUnitDelay(), nil)
+            return
+        }
         completion(nil, NSError(domain: "MockAudioBackend", code: -1, userInfo: [NSLocalizedDescriptionKey: "Mock AU unavailable"]))
     }
 
@@ -221,6 +256,92 @@ private struct MockMicrophonePermission: MicrophonePermissionProviding {
     func authorizationStatus() -> AVAuthorizationStatus { .authorized }
 
     func requestAccess(completion: @escaping @Sendable (Bool) -> Void) { completion(true) }
+}
+
+private final class MockMIDIHardware: MIDIHardwareProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var _sources: [MIDISource]
+    private var _connectedSources: [MIDISource] = []
+    private var _startCount = 0
+    private var _stopCount = 0
+    private var _onSetupChanged: (@Sendable () -> Void)?
+    private var _onHardwareMessage: (@Sendable (MIDIEndpointRef, MIDIUniqueID, MIDIMessage) -> Void)?
+    private var _onVirtualMessage: (@Sendable (MIDIMessage) -> Void)?
+
+    var startResult = MIDIHardwareStartResult(clientReady: true, virtualPortReady: true, errorStatus: noErr)
+
+    init(sources: [MIDISource] = []) {
+        self._sources = sources
+    }
+
+    var sources: [MIDISource] {
+        get { lock.withLock { _sources } }
+        set { lock.withLock { _sources = newValue } }
+    }
+
+    var connectedSources: [MIDISource] {
+        lock.withLock { _connectedSources }
+    }
+
+    var startCount: Int { lock.withLock { _startCount } }
+    var stopCount: Int { lock.withLock { _stopCount } }
+
+    func start(
+        virtualPortName: String,
+        onSetupChanged: @escaping @Sendable () -> Void,
+        onHardwareMessage: @escaping @Sendable (MIDIEndpointRef, MIDIUniqueID, MIDIMessage) -> Void,
+        onVirtualMessage: @escaping @Sendable (MIDIMessage) -> Void
+    ) -> MIDIHardwareStartResult {
+        lock.withLock {
+            _startCount += 1
+            _onSetupChanged = onSetupChanged
+            _onHardwareMessage = onHardwareMessage
+            _onVirtualMessage = onVirtualMessage
+            return startResult
+        }
+    }
+
+    func listSources() -> [MIDISource] {
+        lock.withLock { _sources }
+    }
+
+    func connect(sources: [MIDISource]) {
+        lock.withLock {
+            _connectedSources = sources
+        }
+    }
+
+    func stop() {
+        lock.withLock {
+            _stopCount += 1
+            _connectedSources = []
+            _onSetupChanged = nil
+            _onHardwareMessage = nil
+            _onVirtualMessage = nil
+        }
+    }
+
+    func simulateSetupChanged(newSources: [MIDISource]) {
+        let cb: (@Sendable () -> Void)? = lock.withLock {
+            _sources = newSources
+            return _onSetupChanged
+        }
+        cb?()
+    }
+
+    func simulateHardwareMessage(from source: MIDISource, message: MIDIMessage) {
+        let cb: (@Sendable (MIDIEndpointRef, MIDIUniqueID, MIDIMessage) -> Void)? = lock.withLock {
+            _onHardwareMessage
+        }
+        cb?(source.endpointRef, source.uniqueID, message)
+    }
+
+    func simulateVirtualMessage(_ message: MIDIMessage) {
+        let cb: (@Sendable (MIDIMessage) -> Void)? = lock.withLock {
+            _onVirtualMessage
+        }
+        cb?(message)
+    }
 }
 
 // MARK: - Test Suite
@@ -605,6 +726,515 @@ final class PluckTests: XCTestCase {
         )
         XCTAssertTrue(multiOutput.isMultiOutput)
         XCTAssertFalse(standardDevice.isMultiOutput)
+    }
+
+    // MARK: - Multi-Plugin Support Tests
+
+    func testInitialPluginResolutionRules() {
+        let both: [SupportedPlugin] = [.helixNative, .helixStadiumNative]
+
+        // First launch with both installed: prefer Stadium unless legacy preset.plist exists
+        XCTAssertEqual(
+            SupportedPlugin.resolveInitialPlugin(available: both, savedRawValue: nil, hasLegacyHelixPreset: false),
+            .helixStadiumNative
+        )
+        XCTAssertEqual(
+            SupportedPlugin.resolveInitialPlugin(available: both, savedRawValue: nil, hasLegacyHelixPreset: true),
+            .helixNative
+        )
+
+        // Saved preference wins when still installed
+        XCTAssertEqual(
+            SupportedPlugin.resolveInitialPlugin(available: both, savedRawValue: SupportedPlugin.helixNative.rawValue, hasLegacyHelixPreset: false),
+            .helixNative
+        )
+        XCTAssertEqual(
+            SupportedPlugin.resolveInitialPlugin(available: both, savedRawValue: SupportedPlugin.helixStadiumNative.rawValue, hasLegacyHelixPreset: true),
+            .helixStadiumNative
+        )
+
+        // Saved preference removed -> fall back to remaining installed plugin
+        XCTAssertEqual(
+            SupportedPlugin.resolveInitialPlugin(available: [.helixStadiumNative], savedRawValue: SupportedPlugin.helixNative.rawValue, hasLegacyHelixPreset: true),
+            .helixStadiumNative
+        )
+
+        // Neither installed -> nil
+        XCTAssertNil(
+            SupportedPlugin.resolveInitialPlugin(available: [], savedRawValue: SupportedPlugin.helixNative.rawValue, hasLegacyHelixPreset: true)
+        )
+    }
+
+    func testMinimumEditorSizesPerPlugin() {
+        XCTAssertEqual(SupportedPlugin.helixNative.minimumEditorSize, CGSize(width: 954, height: 425))
+        XCTAssertEqual(SupportedPlugin.helixStadiumNative.minimumEditorSize, CGSize(width: 853, height: 600))
+        // With no plugin installed, the placeholder gets the smallest minimum in each direction.
+        XCTAssertEqual(SupportedPlugin.fallbackMinimumEditorSize, CGSize(width: 853, height: 425))
+    }
+
+    @MainActor
+    func testWindowTitleAndSwitcherVisibilityByInstalledPlugins() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("PluckTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let hardware = MockAudioHardware(devices: [])
+
+        // Single plugin installed (Stadium only)
+        let stadiumOnlyBackend = MockAudioBackend()
+        stadiumOnlyBackend.availableSubTypes = [SupportedPlugin.helixStadiumNative.componentDescription.componentSubType]
+        let managerSingle = AudioEngineManager(
+            hardware: hardware,
+            backend: stadiumOnlyBackend,
+            userDefaults: makeIsolatedDefaults(),
+            stateDirectoryURL: tempDir
+        )
+        XCTAssertTrue(managerSingle.hasAnySupportedPlugin)
+        XCTAssertFalse(managerSingle.canSwitchPlugins)
+        XCTAssertEqual(managerSingle.selectedPlugin, .helixStadiumNative)
+        XCTAssertEqual(managerSingle.windowTitle, "Pluck — Helix Stadium Native")
+
+        // Both installed without legacy preset -> defaults to Stadium, shows switcher, title is "Pluck"
+        let bothBackend = MockAudioBackend()
+        bothBackend.componentAvailable = true
+        let managerBoth = AudioEngineManager(
+            hardware: hardware,
+            backend: bothBackend,
+            userDefaults: makeIsolatedDefaults(),
+            stateDirectoryURL: tempDir
+        )
+        XCTAssertTrue(managerBoth.canSwitchPlugins)
+        XCTAssertEqual(managerBoth.selectedPlugin, .helixStadiumNative)
+        XCTAssertEqual(managerBoth.windowTitle, "Pluck")
+        XCTAssertNotEqual(
+            managerBoth.pluginStateURL(for: .helixNative),
+            managerBoth.pluginStateURL(for: .helixStadiumNative)
+        )
+
+        // Both installed WITH legacy preset.plist -> defaults to Helix Native
+        let legacyURL = tempDir.appendingPathComponent("preset.plist")
+        try Data().write(to: legacyURL)
+        let managerLegacy = AudioEngineManager(
+            hardware: hardware,
+            backend: bothBackend,
+            userDefaults: makeIsolatedDefaults(),
+            stateDirectoryURL: tempDir
+        )
+        XCTAssertEqual(managerLegacy.selectedPlugin, .helixNative)
+    }
+
+    @MainActor
+    func testPluginSelectionPersistenceRescanAndDiagnostics() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("PluckTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let hardware = MockAudioHardware(devices: [])
+        let backend = MockAudioBackend()
+        let defaults = makeIsolatedDefaults()
+
+        // Start with no plugins installed
+        let manager = AudioEngineManager(
+            hardware: hardware,
+            backend: backend,
+            userDefaults: defaults,
+            stateDirectoryURL: tempDir
+        )
+        XCTAssertFalse(manager.hasAnySupportedPlugin)
+
+        // Simulate installing both plugins and rescanning
+        backend.componentAvailable = true
+        manager.rescanPlugins()
+        XCTAssertTrue(manager.hasAnySupportedPlugin)
+        XCTAssertTrue(manager.canSwitchPlugins)
+        XCTAssertEqual(manager.selectedPlugin, .helixStadiumNative)
+
+        // Switch to Helix Native and verify UserDefaults + diagnostics
+        manager.selectPlugin(.helixNative)
+        XCTAssertEqual(manager.selectedPlugin, .helixNative)
+        XCTAssertEqual(defaults.string(forKey: "pluck.selectedPlugin"), SupportedPlugin.helixNative.rawValue)
+
+        let report = manager.buildDiagnosticsReport()
+        XCTAssertTrue(report.contains("Active Plugin: Helix Native"))
+        XCTAssertTrue(report.contains("Installed Plugins: Helix Native, Helix Stadium Native"))
+        XCTAssertTrue(report.contains("Plugin:"))
+    }
+
+    @MainActor
+    func testSwitchingToTheOtherPluginRelaunchesInsteadOfLoadingItInProcess() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("PluckTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+        let defaults = makeIsolatedDefaults()
+        let manager = AudioEngineManager(
+            hardware: MockAudioHardware(devices: []),
+            backend: backend,
+            userDefaults: defaults,
+            stateDirectoryURL: tempDir
+        )
+        var relaunches = 0
+        manager.relaunchHandler = { relaunches += 1 }
+
+        manager.activate()
+        let deadline = Date().addingTimeInterval(5)
+        while manager.pluginLoadedInProcess == nil && Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(manager.pluginLoadedInProcess, .helixStadiumNative)
+        let loadedUnit = try XCTUnwrap(manager.activeUnit)
+
+        // Re-selecting the loaded plugin neither relaunches nor reloads.
+        manager.selectPlugin(.helixStadiumNative)
+        XCTAssertEqual(relaunches, 0)
+
+        // Switching to the other plugin saves the choice and relaunches, leaving this process's plugin alone.
+        manager.selectPlugin(.helixNative)
+        XCTAssertEqual(relaunches, 1)
+        XCTAssertEqual(manager.selectedPlugin, .helixNative)
+        XCTAssertEqual(defaults.string(forKey: "pluck.selectedPlugin"), SupportedPlugin.helixNative.rawValue)
+        XCTAssertTrue(manager.activeUnit === loadedUnit)
+        XCTAssertEqual(manager.pluginLoadedInProcess, .helixStadiumNative)
+    }
+
+    // MARK: - MIDI Support Tests
+
+    func testMIDIMessageParsingFormattingAndUMPWordSkipping() throws {
+        // 3-byte Control Change: Ch 1, CC 69 = 2 (Helix Snapshot 3)
+        let ccWord: UInt32 = (0x2 << 28) | (0xB0 << 16) | (69 << 8) | 2
+        let cc = try XCTUnwrap(MIDIMessage.parse(umpWord: ccWord))
+        XCTAssertEqual(cc.byteCount, 3)
+        XCTAssertEqual(cc.channel, 1)
+        XCTAssertEqual(cc.shortDescription, "Ch 1 · CC 69 = 2")
+        XCTAssertEqual(cc.helixHint, "Helix Snapshot 3")
+        XCTAssertTrue(cc.detailTooltip.contains("Helix Snapshot 3"))
+
+        // 2-byte Program Change: Ch 16, PC 12
+        let pcWord: UInt32 = (0x2 << 28) | (0xCF << 16) | (12 << 8) | 99
+        let pc = try XCTUnwrap(MIDIMessage.parse(umpWord: pcWord))
+        XCTAssertEqual(pc.byteCount, 2)
+        XCTAssertEqual(pc.channel, 16)
+        XCTAssertEqual(pc.data1, 12)
+        XCTAssertEqual(pc.data2, 0)
+        XCTAssertEqual(pc.shortDescription, "Ch 16 · PC 12")
+        XCTAssertEqual(pc.helixHint, "Helix Preset (PC 12)")
+
+        // 2-byte Channel Pressure
+        let cp = try XCTUnwrap(MIDIMessage.parse(status: 0xD2, data1: 77, data2: 55))
+        XCTAssertEqual(cp.byteCount, 2)
+        XCTAssertEqual(cp.channel, 3)
+        XCTAssertEqual(cp.data2, 0)
+
+        // Note On velocity 0 formats as Note Off
+        let noteOffByVel = try XCTUnwrap(MIDIMessage.parse(status: 0x90, data1: 60, data2: 0))
+        XCTAssertEqual(noteOffByVel.byteCount, 3)
+        XCTAssertEqual(noteOffByVel.shortDescription, "Ch 1 · Note C4 off")
+
+        // System Real-Time (Clock 0xF8, Active Sensing 0xFE) and SysEx (0xF0) are ignored
+        XCTAssertNil(MIDIMessage.parse(status: 0xF8, data1: 0, data2: 0))
+        XCTAssertNil(MIDIMessage.parse(status: 0xFE, data1: 0, data2: 0))
+        XCTAssertNil(MIDIMessage.parse(status: 0xF0, data1: 0, data2: 0))
+
+        // Multi-word SysEx7 (MT 0x3 = 2 words) whose 2nd word begins with nibble 0x2 must NOT parse as Channel Voice!
+        let sysexWord0: UInt32 = 0x3006_7E7F
+        let sysexWord1FakeMT2: UInt32 = (0x2 << 28) | (0xB0 << 16) | (68 << 8) | 127
+        let clockWord: UInt32 = (0x1 << 28) | (0xF8 << 16)
+        let validCCWord: UInt32 = (0x2 << 28) | (0xB0 << 16) | (68 << 8) | 127
+
+        var decoded: [MIDIMessage] = []
+        MIDIMessage.decodeUMPWords([sysexWord0, sysexWord1FakeMT2, clockWord, validCCWord]) { decoded.append($0) }
+        XCTAssertEqual(decoded.count, 1)
+        XCTAssertEqual(decoded.first?.data1, 68)
+        XCTAssertEqual(decoded.first?.helixHint, "Helix Tuner On (hardware only — use Learn)")
+
+        // Hardware-only Helix defaults are flagged; commands Native handles directly are not
+        XCTAssertEqual(MIDIMessage.controlChange(channel: 1, controller: 49, value: 127).helixHint, "Helix Footswitch 1 (hardware only — use Learn)")
+        XCTAssertEqual(MIDIMessage.controlChange(channel: 1, controller: 64, value: 127).helixHint, "Helix Tap Tempo (hardware only — use Learn)")
+        XCTAssertEqual(MIDIMessage.controlChange(channel: 1, controller: 32, value: 1).helixHint, "Helix Setlist 2 (send PC after)")
+        XCTAssertEqual(MIDIMessage.controlChange(channel: 1, controller: 2, value: 64).helixHint, "Helix EXP 2 (hardware only — use Learn)")
+        XCTAssertEqual(MIDIMessage.controlChange(channel: 1, controller: 69, value: 8).helixHint, "Helix Next Snapshot")
+
+        // RefCon packing preserves endpointRef and negative uniqueIDs cleanly
+        let packed = SystemMIDIHardware.packRefCon(endpointRef: 42, uniqueID: -123456)
+        let (ep, uid) = SystemMIDIHardware.unpackRefCon(packed)
+        XCTAssertEqual(ep, 42)
+        XCTAssertEqual(uid, -123456)
+    }
+
+    @MainActor
+    func testMIDISelectionPersistenceAndRouting() {
+        let pedalA = MIDISource(endpointRef: 101, uniqueID: 5001, name: "MC6 Pro")
+        let pedalB = MIDISource(endpointRef: 102, uniqueID: 5002, name: "Scarlett MIDI")
+        let hw = MockMIDIHardware(sources: [pedalA, pedalB])
+        let defaults = makeIsolatedDefaults()
+
+        let midi = MIDIManager(hardware: hw, userDefaults: defaults)
+        XCTAssertEqual(midi.selection, .allDevices)
+        midi.activate()
+        XCTAssertEqual(hw.connectedSources, [pedalA, pedalB])
+
+        // Isolate virtual port: disconnects hardware sources
+        midi.selection = .virtualPort
+        XCTAssertEqual(hw.connectedSources, [])
+
+        // Select specific hardware device
+        midi.selection = .device(uniqueID: pedalA.uniqueID, name: pedalA.name)
+        XCTAssertEqual(hw.connectedSources, [pedalA])
+        XCTAssertNil(midi.disconnectedSelectedDevice)
+
+        // Restore in a fresh manager instance
+        let restored = MIDIManager(hardware: hw, userDefaults: defaults)
+        XCTAssertEqual(restored.selection, .device(uniqueID: pedalA.uniqueID, name: pedalA.name))
+        restored.activate()
+        XCTAssertEqual(hw.connectedSources, [pedalA])
+
+        // Off disconnects hardware and persists
+        restored.selection = .off
+        XCTAssertEqual(hw.connectedSources, [])
+        let restoredOff = MIDIManager(hardware: hw, userDefaults: defaults)
+        XCTAssertEqual(restoredOff.selection, .off)
+
+        midi.stop()
+        restored.stop()
+    }
+
+    @MainActor
+    func testMIDIHotPlugDisconnectAndNameFallbackReconnect() {
+        let cheapCable = MIDISource(endpointRef: 201, uniqueID: 0, name: "USB MIDI Interface")
+        let hw = MockMIDIHardware(sources: [cheapCable])
+        let defaults = makeIsolatedDefaults()
+
+        let midi = MIDIManager(hardware: hw, userDefaults: defaults)
+        midi.activate()
+        midi.selection = .device(uniqueID: 0, name: cheapCable.name)
+        XCTAssertEqual(hw.connectedSources, [cheapCable])
+        XCTAssertNil(midi.disconnectedSelectedDevice)
+
+        // Unplug device: keeps saved preference and surfaces Disconnected state
+        hw.sources = []
+        midi.refreshSources()
+        XCTAssertEqual(hw.connectedSources, [])
+        XCTAssertEqual(midi.disconnectedSelectedDevice?.name, cheapCable.name)
+        XCTAssertEqual(midi.selection, .device(uniqueID: 0, name: cheapCable.name))
+
+        // Replug on a new endpointRef with uniqueID == 0: matches by displayName and reconnects
+        let replugged = MIDISource(endpointRef: 305, uniqueID: 0, name: "USB MIDI Interface")
+        hw.sources = [replugged]
+        midi.refreshSources()
+        XCTAssertNil(midi.disconnectedSelectedDevice)
+        XCTAssertEqual(hw.connectedSources, [replugged])
+
+        midi.stop()
+    }
+
+    @MainActor
+    func testMIDIForwardingLifecycleDiagnosticsAndTestMIDI() throws {
+        let pedal = MIDISource(endpointRef: 11, uniqueID: 777, name: "Airstep")
+        let midiHW = MockMIDIHardware(sources: [pedal])
+        let inputDev = AudioDevice(deviceID: 1, name: "Guitar In", uid: "in-1", inputChannels: 2, outputChannels: 0, sampleRate: 48000, isMultiOutput: false)
+        let outputDev = AudioDevice(deviceID: 2, name: "Headphones", uid: "out-1", inputChannels: 0, outputChannels: 2, sampleRate: 48000, isMultiOutput: false)
+        let audioHW = MockAudioHardware(devices: [inputDev, outputDev], defaultInputID: 1, defaultOutputID: 2)
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+
+        let capturedLock = NSLock()
+        var captured: [(AUEventSampleTime, UInt8, [UInt8])] = []
+        backend.customMIDIScheduleBlock = { sampleTime, cable, length, bytesPtr in
+            let bytes = Array(UnsafeBufferPointer(start: bytesPtr, count: length))
+            capturedLock.withLock {
+                captured.append((sampleTime, cable, bytes))
+            }
+        }
+
+        let defaults = makeIsolatedDefaults()
+        let engine = AudioEngineManager(
+            hardware: audioHW,
+            backend: backend,
+            microphonePermission: MockMicrophonePermission(),
+            midiHardware: midiHW,
+            userDefaults: defaults
+        )
+
+        var bleOpened = 0
+        engine.midiManager.bluetoothWindowPresenter = { bleOpened += 1 }
+        engine.midiManager.showBluetoothMIDIWindow()
+        XCTAssertEqual(bleOpened, 1)
+
+        engine.activate()
+        // Wait for stand-in plugin load
+        let loadDeadline = Date().addingTimeInterval(5)
+        while engine.activeUnit == nil && Date() < loadDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertNotNil(engine.activeUnit)
+
+        // While stopped: MIDI is monitored (amber LED, logged) but NOT forwarded to AU
+        midiHW.simulateHardwareMessage(from: pedal, message: .controlChange(channel: 1, controller: 69, value: 2))
+        let stopMsgDeadline = Date().addingTimeInterval(2)
+        while engine.midiManager.activityModel.lastEvent == nil && Date() < stopMsgDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(engine.midiManager.activityModel.lastEvent?.delivery, .engineStopped)
+        XCTAssertEqual(engine.midiManager.activityModel.lastEvent?.sourceName, "Airstep")
+        XCTAssertEqual(engine.midiManager.activityModel.activeLEDState, .engineStopped)
+        XCTAssertEqual(engine.midiManager.forwardingState, .engineStopped)
+        XCTAssertEqual(engine.midiManager.sendNextSnapshotTest(), .engineStopped)
+        XCTAssertTrue(capturedLock.withLock { captured.isEmpty })
+
+        // Start audio engine: MIDI now forwards to AU with AUEventSampleTimeImmediate and exact lengths
+        engine.startEngine()
+        let startDeadline = Date().addingTimeInterval(5)
+        while !engine.isRunning && Date() < startDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertTrue(engine.isRunning)
+
+        // Badge state follows the attached AU sink (published via a MainActor hop)
+        let forwardingDeadline = Date().addingTimeInterval(2)
+        while engine.midiManager.forwardingState != .forwarding && Date() < forwardingDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        XCTAssertEqual(engine.midiManager.forwardingState, .forwarding)
+
+        // 3-byte CC from hardware + 2-byte PC from virtual port + Test MIDI helpers
+        midiHW.simulateHardwareMessage(from: pedal, message: .controlChange(channel: 1, controller: 69, value: 3))
+        midiHW.simulateVirtualMessage(.programChange(channel: 2, program: 5))
+        XCTAssertEqual(engine.midiManager.sendNextSnapshotTest(channel: 1), .forwarded)
+        XCTAssertEqual(engine.midiManager.sendPrevSnapshotTest(channel: 1), .forwarded)
+
+        let capturedSnapshot = capturedLock.withLock { captured }
+        XCTAssertEqual(capturedSnapshot.count, 4)
+        XCTAssertEqual(capturedSnapshot[0].0, AUEventSampleTimeImmediate)
+        XCTAssertEqual(capturedSnapshot[0].1, 0)
+        XCTAssertEqual(capturedSnapshot[0].2, [0xB0, 69, 3])
+        XCTAssertEqual(capturedSnapshot[1].2, [0xC1, 5])         // 2-byte Program Change!
+        XCTAssertEqual(capturedSnapshot[2].2, [0xB0, 69, 8])     // Next Snapshot
+        XCTAssertEqual(capturedSnapshot[3].2, [0xB0, 69, 9])     // Prev Snapshot
+
+        // Off mutes virtual port too
+        engine.midiManager.selection = .off
+        XCTAssertEqual(engine.midiManager.forwardingState, .off)
+        midiHW.simulateVirtualMessage(.programChange(channel: 1, program: 1))
+        XCTAssertEqual(capturedLock.withLock { captured.count }, 4)
+
+        // Diagnostics includes MIDI state
+        let report = engine.buildDiagnosticsReport()
+        XCTAssertTrue(report.contains("MIDI Selection: Off"))
+        XCTAssertTrue(report.contains("MIDI Virtual Port ('Pluck'): Active"))
+        XCTAssertTrue(report.contains("Airstep [uid=777]"))
+
+        // Stop engine detaches sink cleanly
+        engine.stopEngineSynchronouslyForTermination()
+        XCTAssertEqual(midiHW.stopCount, 1)
+    }
+
+    @MainActor
+    func testMIDIConcurrentProducersAndSinkTogglingUnderTSan() {
+        let pedal = MIDISource(endpointRef: 1, uniqueID: 99, name: "Burst Pedal")
+        let hw = MockMIDIHardware(sources: [pedal])
+        let midi = MIDIManager(hardware: hw, userDefaults: makeIsolatedDefaults())
+        midi.activate()
+
+        let counterLock = NSLock()
+        var deliveredCount = 0
+        let block: AUScheduleMIDIEventBlock = { _, _, _, _ in
+            counterLock.withLock { deliveredCount += 1 }
+        }
+
+        let group = DispatchGroup()
+        let q1 = DispatchQueue(label: "test.midi.hw", attributes: .concurrent)
+        let q2 = DispatchQueue(label: "test.midi.virt", attributes: .concurrent)
+        let q3 = DispatchQueue(label: "test.midi.sink", attributes: .concurrent)
+
+        group.enter()
+        q1.async {
+            for i in 0..<200 {
+                hw.simulateHardwareMessage(from: pedal, message: .controlChange(channel: 1, controller: 1, value: UInt8(i % 128)))
+            }
+            group.leave()
+        }
+
+        group.enter()
+        q2.async {
+            for i in 0..<200 {
+                hw.simulateVirtualMessage(.programChange(channel: 1, program: UInt8(i % 128)))
+            }
+            group.leave()
+        }
+
+        group.enter()
+        q3.async {
+            for i in 0..<50 {
+                if i % 2 == 0 {
+                    midi.attachAudioUnitSink(block)
+                } else {
+                    midi.detachAudioUnitSink()
+                }
+            }
+            group.leave()
+        }
+
+        XCTAssertEqual(group.wait(timeout: .now() + 5), .success)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+
+        let diagnostics = midi.buildDiagnosticsSection()
+        XCTAssertTrue(diagnostics.contains("received=400"))
+        XCTAssertLessThanOrEqual(midi.activityModel.recentEvents.count, MIDIActivityModel.maxHistoryCount)
+
+        // After the toggling storm, an attached sink delivers exactly one message per send
+        midi.attachAudioUnitSink(block)
+        let before = counterLock.withLock { deliveredCount }
+        hw.simulateHardwareMessage(from: pedal, message: .controlChange(channel: 1, controller: 1, value: 1))
+        XCTAssertEqual(counterLock.withLock { deliveredCount }, before + 1)
+
+        midi.stop()
+    }
+
+    @MainActor
+    func testMIDINoPluginMIDIFallbackWhenAudioUnitHasNoScheduleBlock() {
+        let pedal = MIDISource(endpointRef: 21, uniqueID: 888, name: "FootCtrlPlus")
+        let midiHW = MockMIDIHardware(sources: [pedal])
+        let inputDev = AudioDevice(deviceID: 1, name: "Guitar In", uid: "in-1", inputChannels: 2, outputChannels: 0, sampleRate: 48000, isMultiOutput: false)
+        let outputDev = AudioDevice(deviceID: 2, name: "Headphones", uid: "out-1", inputChannels: 0, outputChannels: 2, sampleRate: 48000, isMultiOutput: false)
+        let audioHW = MockAudioHardware(devices: [inputDev, outputDev], defaultInputID: 1, defaultOutputID: 2)
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+        backend.customMIDIScheduleBlock = nil
+
+        let engine = AudioEngineManager(
+            hardware: audioHW,
+            backend: backend,
+            microphonePermission: MockMicrophonePermission(),
+            midiHardware: midiHW,
+            userDefaults: makeIsolatedDefaults()
+        )
+        engine.activate()
+        let loadDeadline = Date().addingTimeInterval(5)
+        while engine.activeUnit == nil && Date() < loadDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+
+        engine.startEngine()
+        let startDeadline = Date().addingTimeInterval(5)
+        while !engine.isRunning && Date() < startDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+        let stateDeadline = Date().addingTimeInterval(2)
+        while engine.midiManager.forwardingState != .noPluginMIDI && Date() < stateDeadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        }
+
+        XCTAssertEqual(engine.midiManager.forwardingState, .noPluginMIDI)
+        XCTAssertEqual(engine.midiManager.sendNextSnapshotTest(), .noPluginMIDI)
+        XCTAssertEqual(engine.midiManager.activityModel.lastEvent?.delivery, .noPluginMIDI)
+        XCTAssertTrue(engine.buildDiagnosticsReport().contains("MIDI Forwarding: No Plugin MIDI Block"))
+
+        engine.stopEngineSynchronouslyForTermination()
     }
 
     // MARK: - Opt-in Real Hardware Tests

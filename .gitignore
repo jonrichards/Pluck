@@ -27,3 +27,6 @@ __pycache__/
 # Release archives
 *.zip
 *.dmg
+
+# Vendored dependencies
+vendor/

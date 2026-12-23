@@ -93,10 +93,10 @@ jobs:
           fi
 
       - name: Checkout Code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
@@ -168,10 +168,7 @@ jobs:
             fi
             echo "Signing with identity: $SIGN_IDENTITY"
 
-            codesign --force --options runtime --timestamp --deep \
-              --entitlements Pluck/Pluck.entitlements \
-              --sign "$SIGN_IDENTITY" \
-              "$APP_PATH"
+            ./scripts/codesign_app.sh "$APP_PATH" "$SIGN_IDENTITY" --runtime
             codesign --verify --deep --strict --verbose=2 "$APP_PATH"
 
             # Verify required Hardened Runtime entitlements for Audio Units & audio input
@@ -190,7 +187,7 @@ jobs:
             echo "sign_identity=${SIGN_IDENTITY}" >> "$GITHUB_OUTPUT"
           else
             echo "Signing ad-hoc with entitlements (allow_unsigned=true)..."
-            codesign --force --deep -s - --entitlements Pluck/Pluck.entitlements "$APP_PATH"
+            ./scripts/codesign_app.sh "$APP_PATH" -
             echo "signed_mode=adhoc" >> "$GITHUB_OUTPUT"
           fi
 
@@ -311,7 +308,7 @@ jobs:
           fi
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.vars.outputs.tag }}
           name: Release ${{ steps.vars.outputs.tag }}
@@ -326,10 +323,71 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Update Sparkle Appcast (gh-pages)
+        if: steps.vars.outputs.prerelease != 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.vars.outputs.tag }}
+          SPARKLE_EDDSA_KEY: ${{ secrets.SPARKLE_EDDSA_KEY }}
+        run: |
+          if [ -z "$SPARKLE_EDDSA_KEY" ]; then
+            echo "::warning::SPARKLE_EDDSA_KEY secret is not configured; skipping Sparkle appcast update."
+            exit 0
+          fi
+          SHORT_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Pluck/Info.plist)"
+          BUILD_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" Pluck/Info.plist)"
+          MIN_OS="$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" Pluck/Info.plist)"
+          ZIP_FILE="Pluck-${TAG}.zip"
+
+          ED_KEY_FILE="$RUNNER_TEMP/sparkle_eddsa.key"
+          printf '%s' "$SPARKLE_EDDSA_KEY" > "$ED_KEY_FILE"
+          chmod 600 "$ED_KEY_FILE"
+
+          SIGN_OUT="$(vendor/Sparkle/bin/sign_update --ed-key-file "$ED_KEY_FILE" "$ZIP_FILE")"
+          rm -f "$ED_KEY_FILE"
+          echo "$SIGN_OUT"
+
+          ED_SIGNATURE="$(printf '%s' "$SIGN_OUT" | sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p')"
+          ZIP_LENGTH="$(printf '%s' "$SIGN_OUT" | sed -n 's/.*length="\([^"]*\)".*/\1/p')"
+          if [ -z "$ED_SIGNATURE" ] || [ -z "$ZIP_LENGTH" ]; then
+            echo "::error::Failed to parse Sparkle sign_update output: $SIGN_OUT"
+            exit 1
+          fi
+
+          GH_PAGES_DIR="$RUNNER_TEMP/gh-pages"
+          rm -rf "$GH_PAGES_DIR"
+          if git ls-remote --exit-code --heads origin gh-pages >/dev/null 2>&1; then
+            git clone --depth 1 --branch gh-pages "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "$GH_PAGES_DIR"
+          else
+            mkdir -p "$GH_PAGES_DIR"
+            git -C "$GH_PAGES_DIR" init
+            git -C "$GH_PAGES_DIR" checkout --orphan gh-pages
+            git -C "$GH_PAGES_DIR" remote add origin "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          fi
+
+          python3 scripts/update_appcast.py \
+            --appcast "$GH_PAGES_DIR/appcast.xml" \
+            --tag "$TAG" \
+            --short-version "$SHORT_VERSION" \
+            --build-version "$BUILD_VERSION" \
+            --min-system-version "$MIN_OS" \
+            --download-url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${ZIP_FILE}" \
+            --release-notes-url "https://github.com/${GITHUB_REPOSITORY}/releases/tag/${TAG}" \
+            --ed-signature "$ED_SIGNATURE" \
+            --length "$ZIP_LENGTH"
+
+          git -C "$GH_PAGES_DIR" config user.name "github-actions[bot]"
+          git -C "$GH_PAGES_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$GH_PAGES_DIR" add appcast.xml
+          if ! git -C "$GH_PAGES_DIR" diff --cached --quiet; then
+            git -C "$GH_PAGES_DIR" commit -m "chore: update Sparkle appcast for ${TAG}"
+            git -C "$GH_PAGES_DIR" push -u origin gh-pages
+          fi
+
       - name: Clean Up Signing Keychain & Credentials
         if: always()
         run: |
-          rm -f "$RUNNER_TEMP/build_certificate.p12" "$RUNNER_TEMP/AuthKey.p8"
+          rm -f "$RUNNER_TEMP/build_certificate.p12" "$RUNNER_TEMP/AuthKey.p8" "$RUNNER_TEMP/sparkle_eddsa.key"
           if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
             security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
           fi

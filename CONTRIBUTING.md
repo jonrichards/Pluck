@@ -13,8 +13,8 @@ Please maintain a friendly, welcoming, and professional attitude in all interact
 ## Prerequisites
 
 - **macOS 12.0+** with Xcode installed (the Command Line Tools alone are not enough).
-- **Automated Tests (`make test`)**: Run hermetically using mock hardware and do **not** require Line 6 Helix Native or physical audio interfaces.
-- **Manual App Testing (`make run`)**: **Line 6 Helix Native** (`.component`) is required to test plugin hosting, preset persistence, and the editor GUI.
+- **Automated Tests (`make test`)**: Run hermetically using mock hardware and do **not** require Line 6 plugins or physical audio interfaces.
+- **Manual App Testing (`make run`)**: **Line 6 Helix Native** and/or **Helix Stadium Native** (`.component`) is required to test plugin hosting, switching, preset persistence, and the editor GUI.
 
 ## How to Report Bugs
 

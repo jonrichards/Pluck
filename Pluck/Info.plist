@@ -9,14 +9,24 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>1.1</string>
 	<key>CFBundleVersion</key>
-	<string>2</string>
+	<string>3</string>
 	<key>LSBackgroundOnly</key>
 	<false/>
 	<key>LSMinimumSystemVersion</key>
 	<string>12.0</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Pluck needs access to your audio interface inputs to route your guitar signal.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Pluck uses Bluetooth to discover and connect to wireless MIDI foot controllers and pedals.</string>
+	<key>SUFeedURL</key>
+	<string>https://raw.githubusercontent.com/filiptepper/Pluck/gh-pages/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>rVkpQvnbBUWA3hVbJXVUwfMYxxVmCQHlhY3kXQja7iU=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
 </dict>
 </plist>

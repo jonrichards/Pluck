@@ -23,6 +23,14 @@ pbxproj_content = """// !$*UTF8*$!
 		00000019 /* AudioRingBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000001a /* AudioRingBuffer.swift */; };
 		0000001b /* AudioInputCapturer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000001c /* AudioInputCapturer.swift */; };
 		0000001d /* LevelMeterView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000001e /* LevelMeterView.swift */; };
+		00000028 /* TitleBarButton.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000029 /* TitleBarButton.swift */; };
+		0000002a /* MIDIHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000002b /* MIDIHelper.swift */; };
+		0000002c /* MIDIManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000002d /* MIDIManager.swift */; };
+		0000002e /* MIDIControlView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0000002f /* MIDIControlView.swift */; };
+		00000021 /* SupportedPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000022 /* SupportedPlugin.swift */; };
+		00000023 /* UpdateController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000024 /* UpdateController.swift */; };
+		00000025 /* Sparkle.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 00000027 /* Sparkle.framework */; };
+		00000026 /* Sparkle.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 00000027 /* Sparkle.framework */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -48,16 +56,38 @@ pbxproj_content = """// !$*UTF8*$!
 		0000001a /* AudioRingBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioRingBuffer.swift; sourceTree = "<group>"; };
 		0000001c /* AudioInputCapturer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioInputCapturer.swift; sourceTree = "<group>"; };
 		0000001e /* LevelMeterView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LevelMeterView.swift; sourceTree = "<group>"; };
+		00000029 /* TitleBarButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TitleBarButton.swift; sourceTree = "<group>"; };
+		0000002b /* MIDIHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MIDIHelper.swift; sourceTree = "<group>"; };
+		0000002d /* MIDIManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MIDIManager.swift; sourceTree = "<group>"; };
+		0000002f /* MIDIControlView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MIDIControlView.swift; sourceTree = "<group>"; };
 		0000001f /* PluckAtomics.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PluckAtomics.h; sourceTree = "<group>"; };
+		00000022 /* SupportedPlugin.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SupportedPlugin.swift; sourceTree = "<group>"; };
+		00000024 /* UpdateController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UpdateController.swift; sourceTree = "<group>"; };
+		00000027 /* Sparkle.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Sparkle.framework; path = vendor/Sparkle/Sparkle.framework; sourceTree = "<group>"; };
 		00000050 /* Pluck.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Pluck.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		00000060 /* PluckTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = PluckTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		000000c2 /* Embed Frameworks */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 10;
+			files = (
+				00000026 /* Sparkle.framework in Embed Frameworks */,
+			);
+			name = "Embed Frameworks";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFrameworksBuildPhase section */
 		00000070 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				00000025 /* Sparkle.framework in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -77,6 +107,7 @@ pbxproj_content = """// !$*UTF8*$!
 				00000090 /* Pluck */,
 				00000091 /* PluckTests */,
 				00000092 /* Products */,
+				00000027 /* Sparkle.framework */,
 			);
 			sourceTree = "<group>";
 		};
@@ -88,9 +119,15 @@ pbxproj_content = """// !$*UTF8*$!
 				00000007 /* ContentView.swift */,
 				00000011 /* CoreAudioHelper.swift */,
 				00000013 /* AudioEngineManager.swift */,
+				00000022 /* SupportedPlugin.swift */,
+				00000024 /* UpdateController.swift */,
 				0000001a /* AudioRingBuffer.swift */,
 				0000001c /* AudioInputCapturer.swift */,
 				0000001e /* LevelMeterView.swift */,
+				00000029 /* TitleBarButton.swift */,
+				0000002b /* MIDIHelper.swift */,
+				0000002d /* MIDIManager.swift */,
+				0000002f /* MIDIControlView.swift */,
 				0000001f /* PluckAtomics.h */,
 				00000015 /* AUViewRepresentable.swift */,
 				00000016 /* Assets.xcassets */,
@@ -126,6 +163,7 @@ pbxproj_content = """// !$*UTF8*$!
 				000000b0 /* Sources */,
 				00000070 /* Frameworks */,
 				000000c1 /* Resources */,
+				000000c2 /* Embed Frameworks */,
 			);
 			buildRules = (
 			);
@@ -199,9 +237,15 @@ pbxproj_content = """// !$*UTF8*$!
 				00000003 /* ContentView.swift in Sources */,
 				00000010 /* CoreAudioHelper.swift in Sources */,
 				00000012 /* AudioEngineManager.swift in Sources */,
+				00000021 /* SupportedPlugin.swift in Sources */,
+				00000023 /* UpdateController.swift in Sources */,
 				00000019 /* AudioRingBuffer.swift in Sources */,
 				0000001b /* AudioInputCapturer.swift in Sources */,
 				0000001d /* LevelMeterView.swift in Sources */,
+				00000028 /* TitleBarButton.swift in Sources */,
+				0000002a /* MIDIHelper.swift in Sources */,
+				0000002c /* MIDIManager.swift in Sources */,
+				0000002e /* MIDIControlView.swift in Sources */,
 				00000014 /* AUViewRepresentable.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -317,6 +361,10 @@ pbxproj_content = """// !$*UTF8*$!
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_IDENTITY = "";
 				COMBINE_HIDPI_IMAGES = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/vendor/Sparkle",
+				);
 				INFOPLIST_FILE = Pluck/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -340,6 +388,10 @@ pbxproj_content = """// !$*UTF8*$!
 				CODE_SIGNING_REQUIRED = NO;
 				CODE_SIGN_IDENTITY = "";
 				COMBINE_HIDPI_IMAGES = YES;
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/vendor/Sparkle",
+				);
 				INFOPLIST_FILE = Pluck/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
@@ -357,6 +409,10 @@ pbxproj_content = """// !$*UTF8*$!
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/vendor/Sparkle",
+				);
 				CODE_SIGN_STYLE = Automatic;
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
@@ -375,6 +431,10 @@ pbxproj_content = """// !$*UTF8*$!
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				BUNDLE_LOADER = "$(TEST_HOST)";
+				FRAMEWORK_SEARCH_PATHS = (
+					"$(inherited)",
+					"$(PROJECT_DIR)/vendor/Sparkle",
+				);
 				CODE_SIGN_STYLE = Automatic;
 				CODE_SIGNING_ALLOWED = NO;
 				CODE_SIGNING_REQUIRED = NO;
