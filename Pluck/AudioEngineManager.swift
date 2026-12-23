@@ -413,6 +413,7 @@ private final class AudioQueueWorker: @unchecked Sendable {
     private var configVersion: Int = 0
     private var pluginLoadGeneration: Int = 0
     private var desiredRunning: Bool = false
+    private var failedStartMessage: String? = nil
     private var privateAggregateID: AudioDeviceID? = nil
     private var activeUnit: AVAudioUnit? = nil
     private var activePlugin: SupportedPlugin? = nil
@@ -451,6 +452,7 @@ private final class AudioQueueWorker: @unchecked Sendable {
             guard let self = self else { return }
             self.configVersion = stopVersion
             self.desiredRunning = false
+            self.failedStartMessage = nil
             self.pluginLoadGeneration = loadGeneration
             self.teardownHardware()
             self.activeUnit = nil
@@ -464,13 +466,23 @@ private final class AudioQueueWorker: @unchecked Sendable {
             guard let self = self else { return }
             self.configVersion = version
             self.desiredRunning = true
+            self.failedStartMessage = nil
             self.configureAndRun(version: version, plugin: plugin, loadGeneration: loadGeneration, snapshot: snapshot)
         }
     }
 
     func reconfigureIfRunning(version: Int, plugin: SupportedPlugin, loadGeneration: Int, snapshot: RoutingSnapshot) {
         audioQueue.async { [weak self] in
-            guard let self = self, self.desiredRunning else { return }
+            guard let self = self else { return }
+            guard self.desiredRunning else {
+                if let message = self.failedStartMessage {
+                    let owner = self.owner
+                    Task { @MainActor in
+                        owner?.handleReconfigurationAfterFailedStartOnMain(version: version, message: message)
+                    }
+                }
+                return
+            }
             self.configVersion = version
             self.configureAndRun(version: version, plugin: plugin, loadGeneration: loadGeneration, snapshot: snapshot)
         }
@@ -488,6 +500,7 @@ private final class AudioQueueWorker: @unchecked Sendable {
             guard let self = self else { return }
             self.configVersion = version
             self.desiredRunning = false
+            self.failedStartMessage = nil
             self.teardownHardware()
         }
     }
@@ -496,6 +509,7 @@ private final class AudioQueueWorker: @unchecked Sendable {
         audioQueue.sync {
             self.configVersion += 1
             self.desiredRunning = false
+            self.failedStartMessage = nil
             self.teardownHardware()
         }
     }
@@ -589,10 +603,12 @@ private final class AudioQueueWorker: @unchecked Sendable {
         teardownHardware()
 
         guard let input = snapshot.input, let output = snapshot.output else {
+            let message = "Input or output device not selected."
             desiredRunning = false
+            failedStartMessage = message
             let owner = self.owner
             Task { @MainActor in
-                owner?.handleEngineStartFailureOnMain(version: version, message: "Input or output device not selected.")
+                owner?.handleEngineStartFailureOnMain(version: version, message: message)
             }
             return
         }
@@ -686,12 +702,13 @@ private final class AudioQueueWorker: @unchecked Sendable {
             }
         } catch {
             logger.error("Failed to start audio engine: \(error.localizedDescription, privacy: .public)")
+            let message = "Start failed: \(error.localizedDescription)"
             desiredRunning = false
+            failedStartMessage = message
             teardownHardware()
-            let errMsg = error.localizedDescription
             let owner = self.owner
             Task { @MainActor in
-                owner?.handleEngineStartFailureOnMain(version: version, message: "Start failed: \(errMsg)")
+                owner?.handleEngineStartFailureOnMain(version: version, message: message)
             }
         }
     }
@@ -1335,6 +1352,12 @@ public final class AudioEngineManager: ObservableObject {
         beginActivityAssertion()
         startMeterTimer()
         engineState = .running
+    }
+
+    /// Settles a reconfiguration that was queued behind a start that then failed.
+    fileprivate func handleReconfigurationAfterFailedStartOnMain(version: Int, message: String) {
+        guard engineState == .starting else { return }
+        handleEngineStartFailureOnMain(version: version, message: message)
     }
 
     fileprivate func handleEngineStartFailureOnMain(version: Int, message: String) {
