@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Plugin switcher** buttons use the same flat style as the title-bar sidebar and engine buttons, with quick tooltips showing `Cmd+1` and `Cmd+2`.
 - **In-process AU hosting, one plugin per launch:** the editor now resizes in step with the sidebar slide. Switching to the other plugin restarts Pluck (about 2 s) so the two plugins never share a process. See `docs/plugin-loading.md`.
+- **No plugin crash isolation:** plugins run inside Pluck's own process again, so a plugin crash also quits Pluck, as it did before 1.1.
+- **Title bar:** the window title is no longer shown, including the active plugin's name that 1.1 showed there when only one plugin is installed.
+- **Building from source** now needs Xcode 26 or later (macOS 26 SDK).
 - **Editor sizing:** the editor fills the window down to the plugin's minimum, instead of keeping its default size and being clipped in smaller windows.
 - **Auto-fit:** the window is fitted to the plugin's default editor size on a first launch only. A restored window, including after a plugin switch, keeps the size it was left at.
 
