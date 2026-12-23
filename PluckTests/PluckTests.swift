@@ -1993,7 +1993,7 @@ final class PluckTests: XCTestCase {
     func testAbandoningScheduledRelaunchRestoresSelectionAndAllowsStart() async throws {
         let defaults = makeIsolatedDefaults()
         defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
-        let rig = try makeIsolationRig(defaults: defaults)
+        let rig = makeIsolationRig(defaults: defaults)
         rig.manager.relaunchHandler = { true }
 
         rig.manager.activate()
@@ -2185,7 +2185,7 @@ final class PluckTests: XCTestCase {
     }
 
     private func makeRelauncher(waitingFor process: Process, openCommand: [String], timeout: TimeInterval = 10) -> AppRelauncher {
-        let relauncher = AppRelauncher(
+        nonisolated(unsafe) let relauncher = AppRelauncher(
             processIdentifier: process.processIdentifier,
             openCommand: openCommand,
             timeout: timeout,
