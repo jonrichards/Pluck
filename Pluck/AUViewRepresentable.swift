@@ -295,7 +295,8 @@ final class EditorWindowFitter {
         fitIfReady()
     }
 
-    func containerDidMove(to window: NSWindow) {
+    /// Records the window the host view is in; nil once it has left, so that window is never fitted afterwards.
+    func containerDidMove(to window: NSWindow?) {
         self.window = window
         fitIfReady()
     }
@@ -318,16 +319,14 @@ final class EditorWindowFitter {
     }
 }
 
-/// Root view of the editor host, which reports when it joins a window.
+/// Root view of the editor host, which reports the window it joins and nil when it leaves one.
 @MainActor
-private final class EditorContainerView: NSView {
-    var onMoveToWindow: ((NSWindow) -> Void)?
+final class EditorContainerView: NSView {
+    var onMoveToWindow: ((NSWindow?) -> Void)?
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if let window {
-            onMoveToWindow?(window)
-        }
+        onMoveToWindow?(window)
     }
 }
 
@@ -338,15 +337,21 @@ public struct AUViewRepresentable: NSViewControllerRepresentable {
     /// Smallest size the editor is laid out at; below it the editor scrolls instead of shrinking.
     private let minimumEditorSize: CGSize
     private let sidebarWidth: CGFloat
+    private let fitPolicy: EditorWindowFitPolicy?
 
     public init(audioUnit: AVAudioUnit?, minimumEditorSize: CGSize = .zero, sidebarWidth: CGFloat = 291) {
+        self.init(audioUnit: audioUnit, minimumEditorSize: minimumEditorSize, sidebarWidth: sidebarWidth, fitPolicy: nil)
+    }
+
+    init(audioUnit: AVAudioUnit?, minimumEditorSize: CGSize, sidebarWidth: CGFloat, fitPolicy: EditorWindowFitPolicy?) {
         self.audioUnit = audioUnit
         self.minimumEditorSize = minimumEditorSize
         self.sidebarWidth = sidebarWidth
+        self.fitPolicy = fitPolicy
     }
 
     public func makeCoordinator() -> Coordinator {
-        Coordinator()
+        Coordinator(fitPolicy: fitPolicy ?? .shared)
     }
 
     public func makeNSViewController(context: Context) -> NSViewController {
@@ -368,6 +373,10 @@ public struct AUViewRepresentable: NSViewControllerRepresentable {
     @available(macOS 13.0, *)
     public func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: NSViewController, context: Context) -> CGSize? {
         proposal.replacingUnspecifiedDimensions(by: CGSize(width: 800, height: 600))
+    }
+
+    public static func dismantleNSViewController(_ nsViewController: NSViewController, coordinator: Coordinator) {
+        coordinator.invalidate()
     }
 
     public func updateNSViewController(_ nsViewController: NSViewController, context: Context) {
@@ -474,6 +483,17 @@ public struct AUViewRepresentable: NSViewControllerRepresentable {
     public final class Coordinator {
         var loadedAudioUnitID: ObjectIdentifier?
         var requestGeneration: Int = 0
-        let windowFitter = EditorWindowFitter(policy: .shared)
+        let windowFitter: EditorWindowFitter
+
+        init(fitPolicy: EditorWindowFitPolicy) {
+            windowFitter = EditorWindowFitter(policy: fitPolicy)
+        }
+
+        /// Makes an editor request that is still in flight obsolete and lets go of the window.
+        func invalidate() {
+            requestGeneration += 1
+            windowFitter.editorWillLoad()
+            windowFitter.containerDidMove(to: nil)
+        }
     }
 }

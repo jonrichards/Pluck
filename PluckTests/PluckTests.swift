@@ -2,7 +2,9 @@ import XCTest
 import AVFoundation
 import AudioToolbox
 import CoreAudio
+import CoreAudioKit
 import CoreMIDI
+import SwiftUI
 @testable import Pluck
 
 // MARK: - Test Mocks
@@ -347,6 +349,84 @@ private final class MockMIDIHardware: MIDIHardwareProviding, @unchecked Sendable
 // MARK: - Test Suite
 
 /// Window that takes any frame it is given, with a live-resize state and autosave name the test controls.
+private final class DeferredEditorAudioUnit: AUAudioUnit, @unchecked Sendable {
+    typealias EditorRequest = (NSViewController?) -> Void
+
+    private static let componentDescription = AudioComponentDescription(
+        componentType: kAudioUnitType_Effect,
+        componentSubType: 0x706b4445,
+        componentManufacturer: 0x706b5473,
+        componentFlags: 0,
+        componentFlagsMask: 0
+    )
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var isRegistered = false
+    nonisolated(unsafe) private static var editorRequests: [EditorRequest] = []
+
+    private var inputBusArray: AUAudioUnitBusArray?
+    private var outputBusArray: AUAudioUnitBusArray?
+
+    static var pendingEditorRequestCount: Int {
+        lock.withLock { editorRequests.count }
+    }
+
+    static func instantiate() async throws -> AVAudioUnit {
+        lock.withLock {
+            if !isRegistered {
+                AUAudioUnit.registerSubclass(DeferredEditorAudioUnit.self, as: componentDescription, name: "PluckTests: Deferred Editor", version: 1)
+                isRegistered = true
+            }
+            editorRequests.removeAll()
+        }
+        return try await AVAudioUnit.instantiate(with: componentDescription, options: [])
+    }
+
+    static func answerEditorRequest(with viewController: NSViewController?) {
+        let request: EditorRequest? = lock.withLock { editorRequests.isEmpty ? nil : editorRequests.removeFirst() }
+        request?(viewController)
+    }
+
+    override init(componentDescription: AudioComponentDescription, options: AudioComponentInstantiationOptions = []) throws {
+        try super.init(componentDescription: componentDescription, options: options)
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2) else { return }
+        inputBusArray = AUAudioUnitBusArray(audioUnit: self, busType: .input, busses: [try AUAudioUnitBus(format: format)])
+        outputBusArray = AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [try AUAudioUnitBus(format: format)])
+    }
+
+    override var inputBusses: AUAudioUnitBusArray {
+        inputBusArray ?? AUAudioUnitBusArray(audioUnit: self, busType: .input, busses: [])
+    }
+
+    override var outputBusses: AUAudioUnitBusArray {
+        outputBusArray ?? AUAudioUnitBusArray(audioUnit: self, busType: .output, busses: [])
+    }
+
+    override var internalRenderBlock: AUInternalRenderBlock {
+        { _, _, _, _, _, _, _ in noErr }
+    }
+
+    override func requestViewController(completionHandler: @escaping EditorRequest) {
+        Self.lock.withLock { Self.editorRequests.append(completionHandler) }
+    }
+}
+
+@MainActor
+private final class EditorHostModel: ObservableObject {
+    @Published var showsEditor = true
+}
+
+private struct EditorHostView: View {
+    @ObservedObject var model: EditorHostModel
+    let audioUnit: AVAudioUnit
+    let fitPolicy: EditorWindowFitPolicy
+
+    var body: some View {
+        if model.showsEditor {
+            AUViewRepresentable(audioUnit: audioUnit, minimumEditorSize: CGSize(width: 954, height: 425), sidebarWidth: 291, fitPolicy: fitPolicy)
+        }
+    }
+}
+
 private final class TestEditorWindow: NSWindow {
     var simulatesLiveResize = false
     var simulatedAutosaveName = ""
@@ -1609,7 +1689,12 @@ final class PluckTests: XCTestCase {
 
     @MainActor
     private func makeFitter(savedFrameNames: Set<String>) -> EditorWindowFitter {
-        let fitter = EditorWindowFitter(policy: EditorWindowFitPolicy(savedFrameNames: savedFrameNames))
+        makeFitter(policy: EditorWindowFitPolicy(savedFrameNames: savedFrameNames))
+    }
+
+    @MainActor
+    private func makeFitter(policy: EditorWindowFitPolicy) -> EditorWindowFitter {
+        let fitter = EditorWindowFitter(policy: policy)
         fitter.minimumEditorSize = NSSize(width: 954, height: 425)
         fitter.sidebarWidth = 291
         fitter.animatesFit = false
@@ -1651,6 +1736,66 @@ final class PluckTests: XCTestCase {
             fitter.containerDidMove(to: window)
             XCTAssertEqual(window.contentLayoutRect.size, userSize)
         }
+    }
+
+    @MainActor
+    func testEditorLoadedAfterItsContainerLeftTheWindowDoesNotFitThatWindow() {
+        let idealSize = NSSize(width: 1580, height: 760)
+        let nativeSize = NSSize(width: 1034, height: 656)
+        let window = TestEditorWindow.make(contentSize: idealSize)
+        let policy = EditorWindowFitPolicy(savedFrameNames: [])
+
+        let fitter = makeFitter(policy: policy)
+        let container = EditorContainerView(frame: NSRect(origin: .zero, size: idealSize))
+        container.onMoveToWindow = { fitter.containerDidMove(to: $0) }
+        window.contentView?.addSubview(container)
+        fitter.editorWillLoad()
+
+        // The container leaves the window before the plugin has built its editor
+        container.removeFromSuperview()
+        fitter.editorDidLoad(nativeSize: nativeSize)
+        XCTAssertEqual(window.contentLayoutRect.size, idealSize)
+
+        // The launch's one fit goes to the editor that is shown next
+        let nextFitter = makeFitter(policy: policy)
+        let nextContainer = EditorContainerView(frame: NSRect(origin: .zero, size: idealSize))
+        nextContainer.onMoveToWindow = { nextFitter.containerDidMove(to: $0) }
+        window.contentView?.addSubview(nextContainer)
+        nextFitter.editorDidLoad(nativeSize: nativeSize)
+        XCTAssertEqual(window.contentLayoutRect.size, NSSize(width: 1325, height: 656))
+    }
+
+    @MainActor
+    func testEditorAnsweredAfterItsHostWasRemovedLeavesTheWindowAndTheFitAlone() async throws {
+        let idealSize = NSSize(width: 1580, height: 760)
+        let audioUnit = try await DeferredEditorAudioUnit.instantiate()
+        let fitPolicy = EditorWindowFitPolicy(savedFrameNames: [])
+        let model = EditorHostModel()
+        let window = TestEditorWindow.make(contentSize: idealSize)
+        let host = NSHostingView(rootView: EditorHostView(model: model, audioUnit: audioUnit, fitPolicy: fitPolicy))
+        host.frame = NSRect(origin: .zero, size: idealSize)
+        host.autoresizingMask = [.width, .height]
+        window.contentView?.addSubview(host)
+        await waitUntil { DeferredEditorAudioUnit.pendingEditorRequestCount == 1 }
+
+        func hostedViews(under view: NSView) -> [NSView] {
+            view.subviews.flatMap { [$0] + hostedViews(under: $0) }
+        }
+        let container = try XCTUnwrap(hostedViews(under: host).first { $0 is EditorContainerView })
+        XCTAssertTrue(container.window === window)
+
+        // SwiftUI takes the editor away while the plugin is still building its view
+        model.showsEditor = false
+        await waitUntil { container.window == nil }
+        let editor = NSViewController()
+        editor.view = NSView(frame: NSRect(x: 0, y: 0, width: 1034, height: 656))
+        editor.preferredContentSize = NSSize(width: 1034, height: 656)
+        DeferredEditorAudioUnit.answerEditorRequest(with: editor)
+        try await Task.sleep(nanoseconds: 200_000_000)
+
+        XCTAssertEqual(window.contentLayoutRect.size, idealSize)
+        XCTAssertTrue(container.subviews.isEmpty)
+        XCTAssertTrue(fitPolicy.claimFit(for: window), "The launch's one fit is still there for an editor that is shown.")
     }
 
     @MainActor
