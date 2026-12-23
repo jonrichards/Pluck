@@ -853,7 +853,7 @@ public final class AudioEngineManager: ObservableObject {
     private let hardware: AudioHardwareProviding
     private let userDefaults: UserDefaults
     private let fileManager: FileManager
-    private let customStateDirectoryURL: URL?
+    private let stateDirectoryURL: URL?
     private let logger = Logger(subsystem: "pl.tepper.Pluck", category: "AudioEngine")
 
     private let ringBuffer = AudioRingBuffer(capacity: 16384)
@@ -890,11 +890,13 @@ public final class AudioEngineManager: ObservableObject {
             midiHardware: SystemMIDIHardware(),
             userDefaults: .standard,
             fileManager: .default,
-            stateDirectoryURL: nil,
+            stateDirectoryURL: FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
+                .appendingPathComponent("Pluck", isDirectory: true),
             autoActivate: autoActivate
         )
     }
 
+    /// Presets are kept in `stateDirectoryURL`, or not kept when it is nil; only the public initializer passes the real directory.
     init(
         hardware: AudioHardwareProviding,
         backend: AudioBackendControlling?,
@@ -902,7 +904,7 @@ public final class AudioEngineManager: ObservableObject {
         midiHardware: MIDIHardwareProviding = NoOpMIDIHardware(),
         userDefaults: UserDefaults = .standard,
         fileManager: FileManager = .default,
-        stateDirectoryURL: URL? = nil,
+        stateDirectoryURL: URL?,
         autoActivate: Bool = false
     ) {
         self.hardware = hardware
@@ -911,7 +913,7 @@ public final class AudioEngineManager: ObservableObject {
         self.midiManager = MIDIManager(hardware: midiHardware, userDefaults: userDefaults)
         self.userDefaults = userDefaults
         self.fileManager = fileManager
-        self.customStateDirectoryURL = stateDirectoryURL
+        self.stateDirectoryURL = stateDirectoryURL
 
         let devices = hardware.getAllDevices()
         self.availableDevices = devices
@@ -965,19 +967,6 @@ public final class AudioEngineManager: ObservableObject {
     }
 
     // MARK: - Persistence
-
-    private var stateDirectoryURL: URL? {
-        let baseDir: URL
-        if let custom = customStateDirectoryURL {
-            baseDir = custom
-        } else {
-            guard let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-                return nil
-            }
-            baseDir = appSupport.appendingPathComponent("Pluck", isDirectory: true)
-        }
-        return baseDir
-    }
 
     private func legacyHelixPresetExists() -> Bool {
         guard let dir = stateDirectoryURL,
