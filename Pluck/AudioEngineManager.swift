@@ -834,6 +834,11 @@ public final class AudioEngineManager: ObservableObject {
         }
         return engineState.statusText
     }
+    /// The engine error to show next to a loaded plugin's editor, which stays on screen when the engine fails.
+    public var engineErrorMessage: String? {
+        guard activeUnit != nil, case .error(let message) = engineState else { return nil }
+        return message
+    }
     public var hasAnySupportedPlugin: Bool { !availablePlugins.isEmpty }
     public var canSwitchPlugins: Bool { availablePlugins.count > 1 }
     public var windowTitle: String {
