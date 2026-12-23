@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The title-bar part of the sidebar and divider no longer freezes during the sidebar slide.
+- **Failed start:** after a start that fails, changing a device, channel or buffer size no longer starts live audio or changes hardware buffer sizes. Only Start does.
 
 ## [1.1] - 2026-12-21
 

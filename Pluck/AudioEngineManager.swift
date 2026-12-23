@@ -589,6 +589,7 @@ private final class AudioQueueWorker: @unchecked Sendable {
         teardownHardware()
 
         guard let input = snapshot.input, let output = snapshot.output else {
+            desiredRunning = false
             let owner = self.owner
             Task { @MainActor in
                 owner?.handleEngineStartFailureOnMain(version: version, message: "Input or output device not selected.")
@@ -600,7 +601,13 @@ private final class AudioQueueWorker: @unchecked Sendable {
             if backend.isComponentAvailable(plugin.componentDescription) {
                 pluginLoadGeneration = loadGeneration
                 loadPluginIfNeeded(plugin, generation: loadGeneration, stoppedFromLive: false) { [weak self] au in
-                    guard let self = self, au != nil else { return }
+                    guard let self = self else { return }
+                    guard au != nil else {
+                        if self.configVersion == version {
+                            self.desiredRunning = false
+                        }
+                        return
+                    }
                     self.configureAndRun(version: version, plugin: plugin, loadGeneration: loadGeneration, snapshot: snapshot)
                 }
                 return
@@ -679,6 +686,7 @@ private final class AudioQueueWorker: @unchecked Sendable {
             }
         } catch {
             logger.error("Failed to start audio engine: \(error.localizedDescription, privacy: .public)")
+            desiredRunning = false
             teardownHardware()
             let errMsg = error.localizedDescription
             let owner = self.owner
