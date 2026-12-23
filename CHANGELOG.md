@@ -30,6 +30,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Window growth:** a window too small for the editor's minimum grows once per geometry instead of retrying every 0.3 s when the screen has no room, is left alone in full screen, and is no longer shrunk or moved when it cannot grow.
 - **Failed start:** after a start that fails, changing a device, channel or buffer size no longer starts live audio or changes hardware buffer sizes. Only Start does.
 - **Audio configuration change:** when the output engine stops itself after a hardware configuration change (a new sample rate, for example), Pluck stops and says so instead of still showing "Engine active."
+- **Latency readout:** the estimated round-trip latency now updates when the buffer size changes while the engine is running, from the size the hardware accepted.
+- **Clamped buffer sizes:** when the hardware accepts a different buffer size than requested, the ring buffer's target and latency cushion now use the accepted size at start, matching the size shown.
 
 ## [1.1] - 2026-12-21
 

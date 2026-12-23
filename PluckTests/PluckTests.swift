@@ -15,6 +15,8 @@ private final class MockAudioHardware: AudioHardwareProviding, @unchecked Sendab
     var defaultInputID: AudioDeviceID?
     var defaultOutputID: AudioDeviceID?
     var bufferSizes: [AudioDeviceID: UInt32] = [:]
+    /// The smallest buffer size the hardware accepts; smaller requests are clamped up to it.
+    var minimumBufferSize: UInt32 = 0
     var sampleRates: [AudioDeviceID: Double] = [:]
     var destroyedOrphansCount = 0
     var createdAggregateID: AudioDeviceID = 9000
@@ -58,7 +60,7 @@ private final class MockAudioHardware: AudioHardwareProviding, @unchecked Sendab
     func setBufferSize(deviceID: AudioDeviceID, size: UInt32) -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        bufferSizes[deviceID] = size
+        bufferSizes[deviceID] = max(size, minimumBufferSize)
         return true
     }
 
@@ -124,6 +126,7 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
     private var _activeEngineID: ObjectIdentifier? = nil
     private var _availableSubTypes: Set<OSType> = []
     private var _configureCount = 0
+    private var _lastConfiguredBufferSize: UInt32?
     private var _stopCount = 0
     private var _isRunning = false
     private var _engineStoppedItself = false
@@ -154,6 +157,10 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
 
     var configureCount: Int {
         lock.withLock { _configureCount }
+    }
+
+    var lastConfiguredBufferSize: UInt32? {
+        lock.withLock { _lastConfiguredBufferSize }
     }
 
     var stopCount: Int {
@@ -273,6 +280,7 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
         try lock.withLock {
             _isConfiguring = false
             _configureCount += 1
+            _lastConfiguredBufferSize = bufferSize
             if _shouldThrowOnStart {
                 throw NSError(domain: "MockAudioBackend", code: -2, userInfo: [NSLocalizedDescriptionKey: "Simulated start error"])
             }
@@ -828,6 +836,80 @@ final class PluckTests: XCTestCase {
         // Switching to a 1-channel device must clamp inputChannel to 0 without firing nested didSet storms
         manager.selectedInputDevice = oneCh
         XCTAssertEqual(manager.selectedInputChannel, 0)
+    }
+
+    @MainActor
+    private func makeBufferRig(minimumBufferSize: UInt32 = 0) async -> (manager: AudioEngineManager, hardware: MockAudioHardware, backend: MockAudioBackend) {
+        let interface = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
+        let hardware = MockAudioHardware(devices: [interface], defaultInputID: 10, defaultOutputID: 10)
+        hardware.minimumBufferSize = minimumBufferSize
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+        let manager = AudioEngineManager(hardware: hardware, backend: backend, microphonePermission: MockMicrophonePermission(), userDefaults: makeIsolatedDefaults(), stateDirectoryURL: makeStateDirectory())
+        manager.activate()
+        await waitUntil { manager.activeUnit != nil }
+        return (manager, hardware, backend)
+    }
+
+    /// Round-trip estimate at 48 kHz: device latencies, input and output buffers, and the ring buffer's cushion.
+    private func expectedLatencyMs(hardware: MockAudioHardware, bufferSize: UInt32, ringFrames: UInt32) -> Double {
+        let deviceLatency = hardware.getDeviceLatencyFrames(deviceID: 10, isInput: true) + hardware.getDeviceLatencyFrames(deviceID: 10, isInput: false)
+        return Double(deviceLatency + bufferSize * 2 + ringFrames) / 48000.0 * 1000.0
+    }
+
+    @MainActor
+    func testStartUsesTheBufferSizeTheHardwareAccepted() async throws {
+        let rig = await makeBufferRig(minimumBufferSize: 512)
+        rig.manager.selectedBufferSize = 32
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+
+        // The hardware clamped 32 up to 512, and the backend prepares its ring buffer from that
+        XCTAssertEqual(rig.backend.lastConfiguredBufferSize, 512)
+        XCTAssertEqual(rig.manager.selectedBufferSize, 512)
+        let latency = try XCTUnwrap(rig.manager.estimatedRoundTripLatencyMs)
+        XCTAssertEqual(latency, expectedLatencyMs(hardware: rig.hardware, bufferSize: 512, ringFrames: 1024), accuracy: 0.001)
+        rig.manager.stopEngineSynchronouslyForTermination()
+    }
+
+    @MainActor
+    func testLatencyReadoutFollowsABufferSizeChangeWhileRunning() async throws {
+        let rig = await makeBufferRig()
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+        let atStart = try XCTUnwrap(rig.manager.estimatedRoundTripLatencyMs)
+        XCTAssertEqual(atStart, expectedLatencyMs(hardware: rig.hardware, bufferSize: 128, ringFrames: 512), accuracy: 0.001)
+
+        // Both hardware buffers grow; the ring buffer keeps the cushion it was started with
+        rig.manager.selectedBufferSize = 512
+        await waitUntil { rig.manager.estimatedRoundTripLatencyMs != atStart }
+        let at512 = try XCTUnwrap(rig.manager.estimatedRoundTripLatencyMs)
+        XCTAssertEqual(at512, expectedLatencyMs(hardware: rig.hardware, bufferSize: 512, ringFrames: 512), accuracy: 0.001)
+
+        // The hardware accepts 256 when 64 is requested, and the readout uses what it accepted
+        rig.hardware.minimumBufferSize = 256
+        rig.manager.selectedBufferSize = 64
+        await waitUntil { rig.manager.selectedBufferSize == 256 && rig.manager.estimatedRoundTripLatencyMs != at512 }
+        let at256 = try XCTUnwrap(rig.manager.estimatedRoundTripLatencyMs)
+        XCTAssertEqual(at256, expectedLatencyMs(hardware: rig.hardware, bufferSize: 256, ringFrames: 512), accuracy: 0.001)
+
+        // Stopped: a buffer change publishes no latency
+        rig.manager.stopEngine()
+        rig.manager.selectedBufferSize = 512
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertNil(rig.manager.estimatedRoundTripLatencyMs)
+    }
+
+    func testRingBufferStartPreparationSetsTargetAndCushionFromOneSize() {
+        let ring = AudioRingBuffer()
+        ring.prepareForStart(bufferSize: 512)
+        XCTAssertEqual(ring.targetBufferSize(), 512)
+        XCTAssertEqual(ring.availableToRead(), 1024)
+
+        ring.prepareForStart(bufferSize: 32)
+        XCTAssertEqual(ring.targetBufferSize(), 32)
+        XCTAssertEqual(ring.availableToRead(), 512)
     }
 
     @MainActor

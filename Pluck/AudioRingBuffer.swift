@@ -71,6 +71,13 @@ final class AudioRingBuffer: @unchecked Sendable {
         pluck_atomic_u32_store_relaxed(outputPeakBits, 0)
     }
 
+    /// Sets the target buffer size and refills the latency cushion for a stream that is about to start.
+    /// Must only be called when both producer and consumer audio streams are stopped.
+    func prepareForStart(bufferSize: UInt32) {
+        setTargetBufferSize(bufferSize)
+        reset(prefillFrames: Self.targetLatencyFrames(for: bufferSize))
+    }
+
     /// Updates the active hardware buffer frame size used to compute drift thresholds.
     func setTargetBufferSize(_ size: UInt32) {
         pluck_atomic_u32_store_relaxed(activeBufferSize, max(32, size))
