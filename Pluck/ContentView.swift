@@ -85,12 +85,8 @@ struct ContentView: View {
                             Label("Microphone Access Required", systemImage: "exclamationmark.triangle.fill")
                                 .font(.caption.weight(.semibold))
                                 .foregroundColor(.orange)
-                            Button("Open Privacy Settings") {
-                                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
-                            .font(.caption2)
+                            Button("Open Privacy Settings", action: EngineErrorBanner.openMicrophonePrivacySettings)
+                                .font(.caption2)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(8)
@@ -305,6 +301,14 @@ struct ContentView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let unit = manager.activeUnit {
+                // The sidebar carries engine errors, so they move here while it is collapsed.
+                if isSidebarCollapsed, let message = manager.engineErrorMessage {
+                    EngineErrorBanner(
+                        message: message,
+                        offersPrivacySettings: manager.micPermissionDenied,
+                        showSidebar: { isSidebarCollapsed = false }
+                    )
+                }
                 // Auto-fit sizes the window for the editor plus whatever sidebar is showing.
                 AUViewRepresentable(
                     audioUnit: unit,
@@ -347,6 +351,52 @@ struct ContentView: View {
         // jumped into place after the sidebar slide.
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(NSColor.underPageBackgroundColor))
+    }
+}
+
+/// Engine error shown above the plugin editor, with the actions that lead to a fix.
+/// VoiceOver announces the message when the banner appears or its text changes.
+struct EngineErrorBanner: View {
+    let message: String
+    /// Whether the error is a missing microphone permission, which System Settings can grant.
+    let offersPrivacySettings: Bool
+    let showSidebar: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundColor(.red)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.callout)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if offersPrivacySettings {
+                Button("Open Privacy Settings", action: Self.openMicrophonePrivacySettings)
+            }
+            Button("Show Sidebar", action: showSidebar)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.red.opacity(0.15))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Audio Engine Error")
+        .onAppear { Self.announce(message) }
+        .onChange(of: message) { Self.announce($0) }
+    }
+
+    static func openMicrophonePrivacySettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private static func announce(_ message: String) {
+        NSAccessibility.post(
+            element: NSApp as Any,
+            notification: .announcementRequested,
+            userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue]
+        )
     }
 }
 

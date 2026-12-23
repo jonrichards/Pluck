@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The title-bar part of the sidebar and divider no longer freezes during the sidebar slide.
+- **Engine errors with the sidebar hidden:** a failed start, a denied microphone permission, or a disconnected device now shows above the plugin editor, with buttons to show the sidebar or open Privacy Settings. Before, the error was only visible in the sidebar.
 
 ## [1.1] - 2026-12-21
 
