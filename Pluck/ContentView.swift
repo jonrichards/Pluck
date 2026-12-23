@@ -308,6 +308,8 @@ struct ContentView: View {
                         offersPrivacySettings: manager.micPermissionDenied,
                         showSidebar: { isSidebarCollapsed = false }
                     )
+                } else if isSidebarCollapsed, manager.showsResumeHint {
+                    ResumeHintBanner(message: manager.statusMessage, dismiss: manager.dismissResumeHint)
                 }
                 // Auto-fit sizes the window for the editor plus whatever sidebar is showing.
                 AUViewRepresentable(
@@ -391,12 +393,37 @@ struct EngineErrorBanner: View {
         }
     }
 
-    private static func announce(_ message: String) {
+    static func announce(_ message: String) {
         NSAccessibility.post(
             element: NSApp as Any,
             notification: .announcementRequested,
             userInfo: [.announcement: message, .priority: NSAccessibilityPriorityLevel.high.rawValue]
         )
+    }
+}
+
+/// Prompt shown above the plugin editor after a plugin switch stopped the engine, which never restarts by itself.
+struct ResumeHintBanner: View {
+    let message: String
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "pause.circle.fill")
+                .foregroundColor(.accentColor)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.callout)
+                .lineLimit(2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button("Dismiss", action: dismiss)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.15))
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Engine Stopped")
+        .onAppear { EngineErrorBanner.announce(message) }
     }
 }
 

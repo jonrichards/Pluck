@@ -834,6 +834,11 @@ public final class AudioEngineManager: ObservableObject {
         }
         return engineState.statusText
     }
+    /// Whether the engine was stopped to switch plugins and is waiting for the user to resume it.
+    public var showsResumeHint: Bool {
+        guard activeUnit != nil, case .ready(_, stoppedForSwitch: true) = engineState else { return false }
+        return true
+    }
     /// The engine error to show next to a loaded plugin's editor, which stays on screen when the engine fails.
     public var engineErrorMessage: String? {
         guard activeUnit != nil, case .error(let message) = engineState else { return nil }
@@ -922,6 +927,7 @@ public final class AudioEngineManager: ObservableObject {
         static let selectedBufferSize = "pluck.selectedBufferSize"
         static let isBypassed = "pluck.isBypassed"
         static let selectedPlugin = "pluck.selectedPlugin"
+        static let resumeHintPlugin = "pluck.resumeHintPlugin"
     }
 
     private struct PendingRelaunch {
@@ -961,6 +967,7 @@ public final class AudioEngineManager: ObservableObject {
     private var pluginLoadGeneration: Int = 0
     private var pendingReconfigWorkItem: DispatchWorkItem?
     @Published private var pendingRelaunch: PendingRelaunch? = nil
+    private var resumeHintPlugin: SupportedPlugin?
     private var meterTimer: Timer?
     private var activityToken: NSObjectProtocol? = nil
     private var deviceListenerToken: DeviceListenerToken?
@@ -1169,6 +1176,7 @@ public final class AudioEngineManager: ObservableObject {
     /// Stops the engine and asks `relaunchHandler` for a new process to load `plugin` in,
     /// because this process is reserved for another plugin.
     private func relaunch(into plugin: SupportedPlugin) {
+        let wasRunningOrStarting = isRunning || engineState == .starting
         // Stopping also persists the loaded unit's state before the selection changes.
         stopEngine()
 
@@ -1185,6 +1193,9 @@ public final class AudioEngineManager: ObservableObject {
         )
         selectedPlugin = plugin
         userDefaults.set(plugin.rawValue, forKey: Keys.selectedPlugin)
+        if wasRunningOrStarting {
+            userDefaults.set(plugin.rawValue, forKey: Keys.resumeHintPlugin)
+        }
         logger.info("Relaunching to switch to \(plugin.displayName, privacy: .public)")
         if !scheduleRelaunch() {
             abandonRelaunch()
@@ -1197,12 +1208,25 @@ public final class AudioEngineManager: ObservableObject {
         pendingRelaunch = nil
         selectedPlugin = pending.previousPlugin
         userDefaults.set(pending.previousSavedRawValue, forKey: Keys.selectedPlugin)
+        clearSavedResumeHint()
         logger.error("Could not relaunch to switch to \(pending.plugin.displayName, privacy: .public).")
         engineState = .error(Self.relaunchFailureMessage(for: pending.plugin))
     }
 
     private static func relaunchFailureMessage(for plugin: SupportedPlugin) -> String {
         "Could not restart Pluck to switch to \(plugin.displayName)."
+    }
+
+    private func clearSavedResumeHint() {
+        let none: String? = nil
+        userDefaults.set(none, forKey: Keys.resumeHintPlugin)
+    }
+
+    /// Hides the prompt to resume the engine after a plugin switch, leaving the engine stopped.
+    public func dismissResumeHint() {
+        if case .ready(let plugin, stoppedForSwitch: true) = engineState {
+            engineState = .ready(plugin, stoppedForSwitch: false)
+        }
     }
 
     /// Re-attempts loading the currently selected plugin (e.g. after a load failure).
@@ -1274,6 +1298,10 @@ public final class AudioEngineManager: ObservableObject {
                 currentWorker.handleTopologyChanged()
             }
         })
+
+        // A plugin switch that stopped a live engine leaves a hint for the launch that completes it.
+        resumeHintPlugin = userDefaults.string(forKey: Keys.resumeHintPlugin).flatMap(SupportedPlugin.init(rawValue:))
+        clearSavedResumeHint()
 
         let detected = Self.detectAvailablePlugins(using: backendInstance)
         availablePlugins = detected
@@ -1438,8 +1466,10 @@ public final class AudioEngineManager: ObservableObject {
         restorePluginState(to: unit, for: plugin)
         loadedPlugin = plugin
         activeUnit = unit
+        let resumesAfterRelaunch = resumeHintPlugin == plugin
+        resumeHintPlugin = nil
         if case .loadingPlugin = engineState {
-            engineState = .ready(plugin, stoppedForSwitch: stoppedFromLive)
+            engineState = .ready(plugin, stoppedForSwitch: stoppedFromLive || resumesAfterRelaunch)
         }
     }
 

@@ -1559,6 +1559,148 @@ final class PluckTests: XCTestCase {
         rig.manager.stopEngineSynchronouslyForTermination()
     }
 
+    // MARK: - Resume Hint After a Plugin Switch
+
+    private static let resumeHintKey = "pluck.resumeHintPlugin"
+
+    @MainActor
+    func testSwitchWhileRunningShowsResumeHintOnceAfterRelaunchAndNeverStartsAudio() async throws {
+        let defaults = makeIsolatedDefaults()
+        defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
+        let first = try makeIsolationRig(defaults: defaults)
+        first.manager.relaunchHandler = { true }
+        first.manager.activate()
+        await waitUntil { first.manager.activeUnit != nil }
+        XCTAssertFalse(first.manager.showsResumeHint)
+        first.manager.startEngine()
+        await waitUntil { first.manager.isRunning }
+
+        first.manager.selectPlugin(.helixNative)
+        XCTAssertTrue(first.manager.isRelaunching)
+        first.manager.stopEngineSynchronouslyForTermination()
+
+        // The relaunched process loads the other plugin and shows the hint, with audio still stopped
+        let second = try makeIsolationRig(defaults: defaults, stateDirectory: first.stateDirectory)
+        second.manager.activate()
+        await waitUntil { second.manager.activeUnit != nil }
+        XCTAssertEqual(second.manager.engineState, .ready(.helixNative, stoppedForSwitch: true))
+        XCTAssertTrue(second.manager.showsResumeHint)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(second.manager.isRunning)
+        XCTAssertEqual(second.backend.configureCount, 0)
+
+        // Dismissing the hint leaves the engine stopped
+        second.manager.dismissResumeHint()
+        XCTAssertEqual(second.manager.engineState, .ready(.helixNative, stoppedForSwitch: false))
+        XCTAssertEqual(second.backend.configureCount, 0)
+
+        // A later, unrelated launch has no hint
+        let third = try makeIsolationRig(defaults: defaults, stateDirectory: first.stateDirectory)
+        third.manager.activate()
+        await waitUntil { third.manager.activeUnit != nil }
+        XCTAssertEqual(third.manager.engineState, .ready(.helixNative, stoppedForSwitch: false))
+    }
+
+    @MainActor
+    func testSwitchWhileIdleLeavesNoResumeHint() async throws {
+        let defaults = makeIsolatedDefaults()
+        defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
+        let first = try makeIsolationRig(defaults: defaults)
+        first.manager.relaunchHandler = { true }
+        first.manager.activate()
+        await waitUntil { first.manager.activeUnit != nil }
+
+        first.manager.selectPlugin(.helixNative)
+        XCTAssertTrue(first.manager.isRelaunching)
+        XCTAssertNil(defaults.string(forKey: Self.resumeHintKey))
+
+        let second = try makeIsolationRig(defaults: defaults, stateDirectory: first.stateDirectory)
+        second.manager.activate()
+        await waitUntil { second.manager.activeUnit != nil }
+        XCTAssertEqual(second.manager.engineState, .ready(.helixNative, stoppedForSwitch: false))
+    }
+
+    @MainActor
+    func testRelaunchThatDoesNotHappenTakesTheResumeHintBack() async throws {
+        let defaults = makeIsolatedDefaults()
+        defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
+        let rig = try makeIsolationRig(defaults: defaults)
+        var relaunchCanBeScheduled = false
+        rig.manager.relaunchHandler = { relaunchCanBeScheduled }
+        rig.manager.activate()
+        await waitUntil { rig.manager.activeUnit != nil }
+
+        // The relaunch could not be scheduled
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+        rig.manager.selectPlugin(.helixNative)
+        XCTAssertFalse(rig.manager.isRelaunching)
+        XCTAssertNil(defaults.string(forKey: Self.resumeHintKey))
+
+        // The relaunch was scheduled, then abandoned because Pluck never quit
+        relaunchCanBeScheduled = true
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+        rig.manager.selectPlugin(.helixNative)
+        XCTAssertEqual(defaults.string(forKey: Self.resumeHintKey), SupportedPlugin.helixNative.rawValue)
+        rig.manager.abandonRelaunch()
+        XCTAssertNil(defaults.string(forKey: Self.resumeHintKey))
+        rig.manager.stopEngineSynchronouslyForTermination()
+
+        // The next launch is an ordinary one
+        let next = try makeIsolationRig(defaults: defaults, stateDirectory: rig.stateDirectory)
+        next.manager.activate()
+        await waitUntil { next.manager.activeUnit != nil }
+        XCTAssertEqual(next.manager.engineState, .ready(.helixStadiumNative, stoppedForSwitch: false))
+    }
+
+    @MainActor
+    func testResumeHintForAPluginThatDoesNotLoadIsDiscarded() async throws {
+        let defaults = makeIsolatedDefaults()
+        defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
+        defaults.set(SupportedPlugin.helixNative.rawValue, forKey: Self.resumeHintKey)
+
+        let rig = try makeIsolationRig(defaults: defaults)
+        rig.manager.activate()
+        await waitUntil { rig.manager.activeUnit != nil }
+        XCTAssertEqual(rig.manager.engineState, .ready(.helixStadiumNative, stoppedForSwitch: false))
+        XCTAssertNil(defaults.string(forKey: Self.resumeHintKey))
+    }
+
+    @MainActor
+    func testCollapsedSidebarShowsResumeHintAboveTheEditorUntilDismissed() async throws {
+        let viewDefaults = try makeSuiteDefaults()
+        viewDefaults.set(true, forKey: ContentView.sidebarCollapsedKey)
+
+        let defaults = makeIsolatedDefaults()
+        defaults.set(SupportedPlugin.helixNative.rawValue, forKey: Self.selectedPluginKey)
+        defaults.set(SupportedPlugin.helixNative.rawValue, forKey: Self.resumeHintKey)
+        let rig = try makeIsolationRig(defaults: defaults)
+
+        let host = NSHostingView(rootView: ContentView(manager: rig.manager).defaultAppStorage(viewDefaults))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        rig.manager.activate()
+        await waitUntil { rig.manager.showsResumeHint }
+        await waitForAccessibilityTree(of: host)
+
+        func visibleStrings() -> [String] { accessibilityNodes(under: host).flatMap(accessibilityStrings) }
+        await waitUntil { visibleStrings().contains("Engine Stopped") }
+        XCTAssertTrue(visibleStrings().contains(rig.manager.statusMessage))
+        XCTAssertTrue(rig.manager.statusMessage.contains("Ctrl+Space"))
+
+        let dismiss = try XCTUnwrap(accessibilityNodes(under: host).first {
+            let strings = accessibilityStrings(of: $0)
+            return strings.contains("Dismiss") && strings.contains(NSAccessibility.Role.button.rawValue)
+        })
+        let press = #selector(NSAccessibilityProtocol.accessibilityPerformPress)
+        typealias Press = @convention(c) (NSObject, Selector) -> Bool
+        XCTAssertTrue(unsafeBitCast(dismiss.method(for: press), to: Press.self)(dismiss, press))
+        await waitUntil { !visibleStrings().contains("Engine Stopped") }
+        XCTAssertFalse(rig.manager.isRunning)
+        XCTAssertEqual(rig.backend.configureCount, 0)
+    }
+
     // MARK: - App Relauncher
 
     private func makeDisposableProcess() throws -> Process {
