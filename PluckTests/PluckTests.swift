@@ -3,6 +3,7 @@ import AVFoundation
 import AudioToolbox
 import CoreAudio
 import CoreMIDI
+import SwiftUI
 @testable import Pluck
 
 // MARK: - Test Mocks
@@ -312,6 +313,12 @@ private struct MockMicrophonePermission: MicrophonePermissionProviding {
     func requestAccess(completion: @escaping @Sendable (Bool) -> Void) { completion(true) }
 }
 
+private struct MockDeniedMicrophonePermission: MicrophonePermissionProviding {
+    func authorizationStatus() -> AVAuthorizationStatus { .denied }
+
+    func requestAccess(completion: @escaping @Sendable (Bool) -> Void) { completion(false) }
+}
+
 private final class MockMIDIHardware: MIDIHardwareProviding, @unchecked Sendable {
     private let lock = NSLock()
     private var _sources: [MIDISource]
@@ -411,6 +418,12 @@ final class PluckTests: XCTestCase {
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         return directory
+    }
+
+    private func makeSuiteDefaults() throws -> UserDefaults {
+        // A suite named by a path keeps its file in the temporary directory instead of ~/Library/Preferences
+        let suitePath = makeStateDirectory().appendingPathComponent("preferences").path
+        return try XCTUnwrap(UserDefaults(suiteName: suitePath))
     }
 
     @MainActor
@@ -787,6 +800,188 @@ final class PluckTests: XCTestCase {
         )
         XCTAssertTrue(multiOutput.isMultiOutput)
         XCTAssertFalse(standardDevice.isMultiOutput)
+    }
+
+    // MARK: - Engine Errors Beside a Loaded Editor
+
+    @MainActor
+    private func makeLoadedManager(
+        devices: [AudioDevice]? = nil,
+        microphonePermission: MicrophonePermissionProviding = MockMicrophonePermission()
+    ) async -> (manager: AudioEngineManager, hardware: MockAudioHardware, backend: MockAudioBackend) {
+        let interface = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
+        let builtInMic = AudioDevice(deviceID: 11, name: "MacBook Pro Microphone", uid: "BuiltInMicrophoneDevice", inputChannels: 1, outputChannels: 0, sampleRate: 48000)
+        let hardware = MockAudioHardware(devices: devices ?? [interface, builtInMic], defaultInputID: 10, defaultOutputID: 10)
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+        let manager = AudioEngineManager(
+            hardware: hardware,
+            backend: backend,
+            microphonePermission: microphonePermission,
+            userDefaults: makeIsolatedDefaults(),
+            stateDirectoryURL: makeStateDirectory()
+        )
+        manager.activate()
+        await waitUntil { manager.activeUnit != nil }
+        return (manager, hardware, backend)
+    }
+
+    @MainActor
+    func testFailedStartIsReportedBesideTheLoadedEditorAndClearedByStop() async {
+        let rig = await makeLoadedManager()
+        XCTAssertNil(rig.manager.engineErrorMessage)
+
+        rig.backend.shouldThrowOnStart = true
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.engineState.isError }
+        XCTAssertEqual(rig.manager.engineErrorMessage, "Start failed: Simulated start error")
+        XCTAssertNotNil(rig.manager.activeUnit, "The editor stays loaded while the error is shown.")
+
+        // Panic acknowledges the error
+        rig.manager.stopEngine()
+        XCTAssertNil(rig.manager.engineErrorMessage)
+
+        // A successful start leaves nothing to report
+        rig.backend.shouldThrowOnStart = false
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+        XCTAssertNil(rig.manager.engineErrorMessage)
+        rig.manager.stopEngineSynchronouslyForTermination()
+    }
+
+    @MainActor
+    func testStartWithoutDevicesIsReportedBesideTheLoadedEditor() async {
+        let rig = await makeLoadedManager(devices: [])
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.engineState.isError }
+        XCTAssertEqual(rig.manager.engineErrorMessage, "Input or output device not selected.")
+    }
+
+    @MainActor
+    func testMicrophoneDenialIsReportedBesideTheLoadedEditor() async {
+        let rig = await makeLoadedManager(microphonePermission: MockDeniedMicrophonePermission())
+        rig.manager.startEngine()
+        XCTAssertEqual(rig.manager.engineErrorMessage, "Microphone access denied in System Settings.")
+        XCTAssertTrue(rig.manager.micPermissionDenied)
+        XCTAssertEqual(rig.backend.configureCount, 0)
+    }
+
+    @MainActor
+    func testDeviceDisconnectIsReportedBesideTheLoadedEditor() async {
+        let rig = await makeLoadedManager()
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+
+        rig.hardware.simulateDeviceListChange(rig.hardware.getAllDevices().filter { $0.uid != "usb-scarlett" })
+        await waitUntil { rig.manager.engineState.isError }
+        XCTAssertEqual(rig.manager.engineErrorMessage, "Audio device 'Scarlett 2i2' disconnected. Engine stopped.")
+        XCTAssertNotNil(rig.manager.activeUnit)
+    }
+
+    @MainActor
+    func testPluginLoadFailureIsLeftToTheEditorPaneErrorView() async {
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        let manager = AudioEngineManager(hardware: MockAudioHardware(devices: []), backend: backend, userDefaults: makeIsolatedDefaults(), stateDirectoryURL: makeStateDirectory())
+        manager.activate()
+        await waitUntil { manager.engineState.isError }
+        XCTAssertNil(manager.activeUnit)
+        XCTAssertNil(manager.engineErrorMessage)
+    }
+
+    /// SwiftUI's accessibility nodes do not formally adopt `NSAccessibilityProtocol`, so they are queried by selector.
+    private func accessibilityNodes(under element: Any) -> [NSObject] {
+        let selector = #selector(NSAccessibilityProtocol.accessibilityChildren)
+        guard let node = element as? NSObject, node.responds(to: selector),
+              let children = node.perform(selector)?.takeUnretainedValue() as? [Any] else { return [] }
+        return children.flatMap { child -> [NSObject] in
+            guard let childNode = child as? NSObject else { return [] }
+            return [childNode] + accessibilityNodes(under: childNode)
+        }
+    }
+
+    private func accessibilityStrings(of node: NSObject) -> [String] {
+        let selectors = [
+            #selector(NSAccessibilityProtocol.accessibilityValue),
+            #selector(NSAccessibilityProtocol.accessibilityLabel),
+            #selector(NSAccessibilityProtocol.accessibilityTitle),
+            #selector(NSAccessibilityProtocol.accessibilityRole)
+        ]
+        return selectors.compactMap { selector in
+            guard node.responds(to: selector) else { return nil }
+            return node.perform(selector)?.takeUnretainedValue() as? String
+        }
+    }
+
+    /// SwiftUI builds its accessibility nodes only after an accessibility client has queried the app.
+    @MainActor
+    private func waitForAccessibilityTree(of host: NSView) async {
+        host.layoutSubtreeIfNeeded()
+        var role: CFTypeRef?
+        AXUIElementCopyAttributeValue(AXUIElementCreateApplication(getpid()), kAXRoleAttribute as CFString, &role)
+        await waitUntil { !accessibilityNodes(under: host).isEmpty }
+    }
+
+    @MainActor
+    func testCollapsedSidebarShowsEngineErrorAboveTheLoadedEditor() async throws {
+        // `@AppStorage` needs a real store; a throwaway suite keeps Pluck's own preferences untouched
+        let viewDefaults = try makeSuiteDefaults()
+        viewDefaults.set(true, forKey: ContentView.sidebarCollapsedKey)
+
+        let rig = await makeLoadedManager()
+        let loadedUnit = rig.manager.activeUnit
+        let host = NSHostingView(rootView: ContentView(manager: rig.manager).defaultAppStorage(viewDefaults))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
+        window.contentView = host
+        await waitForAccessibilityTree(of: host)
+
+        func visibleStrings() -> [String] { accessibilityNodes(under: host).flatMap(accessibilityStrings) }
+        XCTAssertFalse(visibleStrings().contains("Audio Engine Error"))
+
+        rig.backend.shouldThrowOnStart = true
+        rig.manager.startEngine()
+        await waitUntil { visibleStrings().contains("Audio Engine Error") }
+        XCTAssertTrue(visibleStrings().contains("Start failed: Simulated start error"))
+        XCTAssertTrue(visibleStrings().contains("Apple Delay"), "The stand-in unit's editor stays mounted next to the banner.")
+        XCTAssertTrue(rig.manager.activeUnit === loadedUnit)
+
+        // The banner's action brings the sidebar back, which then carries the error itself
+        let showSidebar = try XCTUnwrap(accessibilityNodes(under: host).first {
+            let strings = accessibilityStrings(of: $0)
+            return strings.contains("Show Sidebar") && strings.contains(NSAccessibility.Role.button.rawValue)
+        })
+        let press = #selector(NSAccessibilityProtocol.accessibilityPerformPress)
+        typealias Press = @convention(c) (NSObject, Selector) -> Bool
+        XCTAssertTrue(unsafeBitCast(showSidebar.method(for: press), to: Press.self)(showSidebar, press))
+        await waitUntil { !visibleStrings().contains("Audio Engine Error") }
+        XCTAssertFalse(viewDefaults.bool(forKey: ContentView.sidebarCollapsedKey))
+        XCTAssertTrue(visibleStrings().contains { $0.contains("Simulated start error") })
+    }
+
+    @MainActor
+    func testEngineErrorBannerExposesMessageAndActionsToAccessibility() async throws {
+        let message = "Audio device 'Scarlett 2i2' disconnected. Engine stopped."
+        var showSidebarRequests = 0
+        let banner = EngineErrorBanner(message: message, offersPrivacySettings: true, showSidebar: { showSidebarRequests += 1 })
+        let host = NSHostingView(rootView: banner)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 60), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = host
+        await waitForAccessibilityTree(of: host)
+
+        let nodes = accessibilityNodes(under: host)
+        let strings = nodes.map(accessibilityStrings)
+        XCTAssertTrue(strings.contains { $0.contains(message) }, "The message must be readable, not only shown on hover: \(strings)")
+        XCTAssertTrue(strings.contains { $0.contains("Open Privacy Settings") && $0.contains(NSAccessibility.Role.button.rawValue) })
+
+        let showSidebar = try XCTUnwrap(nodes.first {
+            let strings = accessibilityStrings(of: $0)
+            return strings.contains("Show Sidebar") && strings.contains(NSAccessibility.Role.button.rawValue)
+        })
+        let press = #selector(NSAccessibilityProtocol.accessibilityPerformPress)
+        typealias Press = @convention(c) (NSObject, Selector) -> Bool
+        XCTAssertTrue(unsafeBitCast(showSidebar.method(for: press), to: Press.self)(showSidebar, press))
+        XCTAssertEqual(showSidebarRequests, 1)
     }
 
     // MARK: - Multi-Plugin Support Tests
