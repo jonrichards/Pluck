@@ -1,6 +1,6 @@
 # Plugin loading: in-process, one plugin per process
 
-**Status:** Proposed in PR #4, pending the maintainer's review.
+**Status:** Merged in PR #4.
 
 ## Context
 

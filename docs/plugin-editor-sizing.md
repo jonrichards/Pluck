@@ -1,6 +1,6 @@
 # Plugin editor minimum sizes
 
-**Status:** Proposed in PR #4, pending the maintainer's review. Every number and rule here is open to change.
+**Status:** Merged in PR #4. Every number and rule here is open to change.
 
 ## Context
 
@@ -37,7 +37,7 @@ Editor area only, in points. Logic's header (102 pt) and footer (40 pt) are excl
    - Sidebar hidden: window minimum width = editor minimum.
    - Minimum height is the editor's minimum either way. The sidebar scrolls when it doesn't fit, and PANIC stays pinned below it.
 3. **Stadium's built-in sidebar doesn't change any of this.** When Stadium opens its sidebar, Logic widens the plugin window to about 1278 pt. Pluck shouldn't: together with Pluck's own sidebar the window would be over 1560 pt wide and could run off a laptop screen, hiding Stadium's resize corner. Stadium squeezes its layout to fit instead, which is a better outcome than an unreachable resize corner.
-4. **The scroll view stays as a safety net.** Its content stays at least the current plugin's minimum, so if a future plugin version needs more room than these numbers, the editor scrolls instead of being clipped. The scroll view sizes its content in its own layout pass (`tile()`), in step with the window, rather than through a frame-change notification.
+4. **The scroll view stays as a safety net.** Its content stays at least the minimum configured for the current plugin, so when the visible area is smaller than that, the editor scrolls instead of being clipped. Pluck doesn't discover a plugin's real minimum: if a new plugin version needs more room, these numbers have to be measured again. The scroll view sizes its content in its own layout pass (`tile()`), in step with the window, rather than through a frame-change notification.
 5. **The minimum is enforced once, on the window.** The editor view itself carries no `minWidth` frame and no `.clipped()`: the window's minimum width already guarantees the editor's, and the scroll view clips the plugin. With both modifiers on the editor, the title-bar part of Pluck's sidebar and divider stopped animating during the sidebar slide (see [the sidebar slide bug](bugs/sidebar-slide-jitter.md)).
 6. **If no supported plugin is installed,** the placeholder uses the smallest minimum in each direction (853 × 425).
 7. **Auto-fit on load is unchanged:** the window still opens at the plugin's default size plus the sidebar, clamped to the screen. Its height floor is now the plugin's minimum height instead of a fixed 680 pt.
