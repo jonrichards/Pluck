@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - The title-bar part of the sidebar and divider no longer freezes during the sidebar slide.
 - **Plugin isolation:** a failed plugin load, a restart that could not be scheduled, or a rescan after an uninstall can no longer load both Line 6 plugins into one process. A failed restart restores the previous plugin selection.
+- **Relaunch helper:** gives up after 15 s if Pluck has not quit, so quitting later no longer reopens the app, and logs when the app can't be reopened.
 
 ## [1.1] - 2026-12-21
 

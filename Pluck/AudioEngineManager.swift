@@ -1187,7 +1187,7 @@ public final class AudioEngineManager: ObservableObject {
     }
 
     /// Restores the selection and saved preference from before a relaunch that did not happen.
-    private func abandonRelaunch() {
+    public func abandonRelaunch() {
         guard let pending = pendingRelaunch else { return }
         pendingRelaunch = nil
         selectedPlugin = pending.previousPlugin

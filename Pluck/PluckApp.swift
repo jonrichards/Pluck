@@ -9,6 +9,7 @@ extension Notification.Name {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let manager: AudioEngineManager?
     let updateController: UpdateController?
+    private var relauncher: AppRelauncher?
 
     private static var isTesting: Bool {
         NSClassFromString("XCTestCase") != nil ||
@@ -24,26 +25,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Quits and reopens Pluck, so the newly selected plugin loads into a fresh process.
-    /// A detached shell waits for this process to exit before reopening the app, so the
-    /// two never run at once (and never compete for the audio devices).
+    /// A helper waits for this process to exit before reopening the app, so the two never
+    /// run at once (and never compete for the audio devices).
     /// Returns false when the relaunch could not be scheduled; Pluck then keeps running.
     private func relaunch() -> Bool {
-        let pid = ProcessInfo.processInfo.processIdentifier
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: "/bin/sh")
-        task.arguments = [
-            "-c",
-            "while /bin/kill -0 \(pid) 2>/dev/null; do /bin/sleep 0.05; done; /usr/bin/open \"$0\"",
-            Bundle.main.bundleURL.path
-        ]
+        let relauncher = AppRelauncher(
+            processIdentifier: ProcessInfo.processInfo.processIdentifier,
+            openCommand: ["/usr/bin/open", Bundle.main.bundleURL.path]
+        )
         do {
-            try task.run()
+            try relauncher.start()
         } catch {
             NSLog("Pluck: could not schedule relaunch: \(error)")
             return false
         }
+        self.relauncher = relauncher
+        abandonRelaunchIfStillRunning(after: relauncher.timeout)
         NSApp.terminate(nil)
         return true
+    }
+
+    /// Gives up on a relaunch when termination was cancelled or stalled, so that quitting
+    /// Pluck later does not reopen it.
+    private func abandonRelaunchIfStillRunning(after timeout: TimeInterval) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            guard let self, let relauncher = self.relauncher else { return }
+            relauncher.cancel()
+            self.relauncher = nil
+            self.manager?.abandonRelaunch()
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {

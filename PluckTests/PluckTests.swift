@@ -1334,6 +1334,142 @@ final class PluckTests: XCTestCase {
         XCTAssertEqual(refusals.value, attempts / 2)
     }
 
+    @MainActor
+    func testAbandoningScheduledRelaunchRestoresSelectionAndAllowsStart() async throws {
+        let defaults = makeIsolatedDefaults()
+        defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
+        let rig = try makeIsolationRig(defaults: defaults)
+        rig.manager.relaunchHandler = { true }
+
+        rig.manager.activate()
+        await waitUntil { rig.manager.activeUnit != nil }
+
+        // Nothing is pending yet, so there is nothing to abandon
+        rig.manager.abandonRelaunch()
+        XCTAssertFalse(rig.manager.engineState.isError)
+
+        // The relaunch was scheduled, but Pluck is still running when the helper's deadline passes
+        rig.manager.selectPlugin(.helixNative)
+        XCTAssertTrue(rig.manager.isRelaunching)
+        rig.manager.abandonRelaunch()
+
+        XCTAssertFalse(rig.manager.isRelaunching)
+        XCTAssertTrue(rig.manager.engineState.isError)
+        XCTAssertEqual(rig.manager.selectedPlugin, .helixStadiumNative)
+        XCTAssertEqual(defaults.string(forKey: Self.selectedPluginKey), SupportedPlugin.helixStadiumNative.rawValue)
+
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType])
+        rig.manager.stopEngineSynchronouslyForTermination()
+    }
+
+    // MARK: - App Relauncher
+
+    private func makeDisposableProcess() throws -> Process {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["30"]
+        try process.run()
+        addTeardownBlock {
+            if process.isRunning {
+                process.terminate()
+            }
+        }
+        return process
+    }
+
+    /// A stand-in for `open` that appends a line to a file each time it runs.
+    private func makeFakeOpener() -> (command: [String], openCount: () -> Int) {
+        let marker = FileManager.default.temporaryDirectory.appendingPathComponent("PluckTests-opened-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: marker) }
+        let command = ["/bin/sh", "-c", "echo opened >> \"$0\"", marker.path]
+        return (command, { (try? String(contentsOf: marker, encoding: .utf8))?.split(separator: "\n").count ?? 0 })
+    }
+
+    private func makeRelauncher(waitingFor process: Process, openCommand: [String], timeout: TimeInterval = 10) -> AppRelauncher {
+        let relauncher = AppRelauncher(
+            processIdentifier: process.processIdentifier,
+            openCommand: openCommand,
+            timeout: timeout,
+            diagnosticCommand: "/usr/bin/true",
+            capturesStandardError: true
+        )
+        addTeardownBlock { relauncher.cancel() }
+        return relauncher
+    }
+
+    func testRelauncherReopensOnceAfterTheProcessExits() throws {
+        let process = try makeDisposableProcess()
+        let opener = makeFakeOpener()
+        let relauncher = makeRelauncher(waitingFor: process, openCommand: opener.command)
+        try relauncher.start()
+
+        // Nothing opens while the process is still shutting down
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertEqual(opener.openCount(), 0)
+
+        process.terminate()
+        process.waitUntilExit()
+        XCTAssertEqual(relauncher.waitForOutcome(), .reopened)
+        XCTAssertEqual(opener.openCount(), 1)
+    }
+
+    func testRelauncherGivesUpAfterTimeoutAndNeverReopens() throws {
+        let process = try makeDisposableProcess()
+        let opener = makeFakeOpener()
+        let relauncher = makeRelauncher(waitingFor: process, openCommand: opener.command, timeout: 0.3)
+        try relauncher.start()
+
+        XCTAssertEqual(relauncher.waitForOutcome(), .timedOut)
+        XCTAssertTrue(process.isRunning, "The helper must never signal the process it waits for.")
+        XCTAssertEqual(opener.openCount(), 0)
+        XCTAssertTrue(relauncher.standardErrorOutput().contains("giving up without reopening"))
+
+        // Quitting later, after the deadline, does not reopen anything
+        process.terminate()
+        process.waitUntilExit()
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertEqual(opener.openCount(), 0)
+    }
+
+    func testCancelledRelauncherNeverReopens() throws {
+        let process = try makeDisposableProcess()
+        let opener = makeFakeOpener()
+        let relauncher = makeRelauncher(waitingFor: process, openCommand: opener.command)
+        try relauncher.start()
+
+        relauncher.cancel()
+        XCTAssertEqual(relauncher.waitForOutcome(), .cancelled)
+        XCTAssertTrue(process.isRunning)
+
+        process.terminate()
+        process.waitUntilExit()
+        Thread.sleep(forTimeInterval: 0.3)
+        XCTAssertEqual(opener.openCount(), 0)
+    }
+
+    func testRelauncherReportsOpenerFailure() throws {
+        let process = try makeDisposableProcess()
+        let relauncher = makeRelauncher(waitingFor: process, openCommand: ["/usr/bin/false"])
+        try relauncher.start()
+
+        process.terminate()
+        process.waitUntilExit()
+        XCTAssertEqual(relauncher.waitForOutcome(), .openFailed)
+        XCTAssertTrue(relauncher.standardErrorOutput().contains("could not reopen the app"))
+    }
+
+    func testRelauncherStartThrowsWhenTheHelperCannotLaunch() throws {
+        let process = try makeDisposableProcess()
+        let relauncher = AppRelauncher(
+            processIdentifier: process.processIdentifier,
+            openCommand: ["/usr/bin/true"],
+            shellURL: URL(fileURLWithPath: "/nonexistent/sh")
+        )
+        XCTAssertThrowsError(try relauncher.start())
+    }
+
     // MARK: - MIDI Support Tests
 
     func testMIDIMessageParsingFormattingAndUMPWordSkipping() throws {
