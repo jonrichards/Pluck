@@ -145,6 +145,8 @@ struct SystemMicrophonePermission: MicrophonePermissionProviding {
 /// Abstraction over `AVAudioEngine` + `AudioInputCapturer` graph lifecycle for deterministic testing.
 protocol AudioBackendControlling: AnyObject, Sendable {
     var activeEngineID: ObjectIdentifier? { get }
+    /// Whether the output engine is rendering; false once it has stopped itself after a configuration change.
+    var isEngineRunning: Bool { get }
     func isComponentAvailable(_ desc: AudioComponentDescription) -> Bool
     func instantiateAudioUnit(_ desc: AudioComponentDescription, completion: @escaping @Sendable (AVAudioUnit?, Error?) -> Void)
     func preparePassively(audioUnit: AVAudioUnit, ringBuffer: AudioRingBuffer)
@@ -179,6 +181,7 @@ final class LiveAudioBackend: AudioBackendControlling, @unchecked Sendable {
     private var inputCapturer: AudioInputCapturer?
 
     var activeEngineID: ObjectIdentifier? { ObjectIdentifier(engine) }
+    var isEngineRunning: Bool { engine.isRunning }
 
     func isComponentAvailable(_ desc: AudioComponentDescription) -> Bool {
         var mutableDesc = desc
@@ -500,12 +503,14 @@ private final class AudioQueueWorker: @unchecked Sendable {
         }
     }
 
-    func handleTopologyChanged() {
+    func handleTopologyChanged(engineConfigurationChanged: Bool = false) {
         let freshDevices = hardware.getAllDevices()
         let wasDesiredRunning = desiredRunning
+        // `AVAudioEngine` stops itself before it reports a hardware configuration change.
+        let engineStopped = engineConfigurationChanged && wasDesiredRunning && !backend.isEngineRunning
         let owner = self.owner
         Task { @MainActor in
-            owner?.applyTopologyChangeOnMain(freshDevices: freshDevices, wasDesiredRunning: wasDesiredRunning)
+            owner?.applyTopologyChangeOnMain(freshDevices: freshDevices, wasDesiredRunning: wasDesiredRunning, engineStopped: engineStopped)
         }
     }
 
@@ -1144,7 +1149,7 @@ public final class AudioEngineManager: ObservableObject {
             let changedEngineID = notification.object.map { ObjectIdentifier($0 as AnyObject) }
             currentWorker.audioQueue.async {
                 guard currentWorker.activeEngineMatches(changedEngineID) else { return }
-                currentWorker.handleTopologyChanged()
+                currentWorker.handleTopologyChanged(engineConfigurationChanged: true)
             }
         })
 
@@ -1343,7 +1348,7 @@ public final class AudioEngineManager: ObservableObject {
         isSuppressingDidSet = false
     }
 
-    fileprivate func applyTopologyChangeOnMain(freshDevices: [AudioDevice], wasDesiredRunning: Bool) {
+    fileprivate func applyTopologyChangeOnMain(freshDevices: [AudioDevice], wasDesiredRunning: Bool, engineStopped: Bool) {
         availableDevices = freshDevices
 
         let currentIn = selectedInputDevice
@@ -1381,17 +1386,24 @@ public final class AudioEngineManager: ObservableObject {
 
         if let disconnected = missingName, wasDesiredRunning {
             // Acoustic safety: never auto-switch to built-in mic while live!
-            pendingReconfigWorkItem?.cancel()
-            pendingReconfigWorkItem = nil
-            latestPublishedVersion += 1
-            let version = latestPublishedVersion
-            stopMeterTimer()
-            endActivityAssertion()
-            estimatedRoundTripLatencyMs = nil
-            pluginLatencyMs = nil
-            engineState = .error("Audio device '\(disconnected)' disconnected. Engine stopped.")
-            worker.stop(version: version)
+            stopAfterHardwareChange(message: "Audio device '\(disconnected)' disconnected. Engine stopped.")
+        } else if engineStopped, isRunning {
+            // The output engine is silent now, so say so and let the user restart deliberately.
+            stopAfterHardwareChange(message: "Audio device configuration changed. Engine stopped.")
         }
+    }
+
+    private func stopAfterHardwareChange(message: String) {
+        pendingReconfigWorkItem?.cancel()
+        pendingReconfigWorkItem = nil
+        latestPublishedVersion += 1
+        let version = latestPublishedVersion
+        stopMeterTimer()
+        endActivityAssertion()
+        estimatedRoundTripLatencyMs = nil
+        pluginLatencyMs = nil
+        engineState = .error(message)
+        worker.stop(version: version)
     }
 
     // MARK: - Private MainActor Helpers

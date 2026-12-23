@@ -120,6 +120,7 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
     private var _configureCount = 0
     private var _stopCount = 0
     private var _isRunning = false
+    private var _engineStoppedItself = false
     private var _shouldThrowOnStart = false
     private var _isConfiguring = false
     private var _configureGate: DispatchSemaphore? = nil
@@ -155,6 +156,15 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
 
     var isRunning: Bool {
         lock.withLock { _isRunning }
+    }
+
+    var isEngineRunning: Bool {
+        lock.withLock { _isRunning && !_engineStoppedItself }
+    }
+
+    /// Stands in for `AVAudioEngine` stopping itself when its hardware configuration changes.
+    func simulateEngineStoppingItself() {
+        lock.withLock { _engineStoppedItself = true }
     }
 
     var shouldThrowOnStart: Bool {
@@ -228,6 +238,7 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
                 throw NSError(domain: "MockAudioBackend", code: -2, userInfo: [NSLocalizedDescriptionKey: "Simulated start error"])
             }
             _isRunning = shouldStart
+            _engineStoppedItself = false
         }
     }
 
@@ -657,6 +668,69 @@ final class PluckTests: XCTestCase {
         XCTAssertTrue(manager.engineState.isError)
         XCTAssertFalse(backend.isRunning)
         XCTAssertEqual(backend.configureCount, 1, "The engine must not restart on the built-in microphone.")
+    }
+
+    @MainActor
+    private func makeRunningManager() async -> (manager: AudioEngineManager, backend: MockAudioBackend, engine: NSObject) {
+        let interface = AudioDevice(deviceID: 10, name: "Scarlett 2i2", uid: "usb-scarlett", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
+        let backend = MockAudioBackend()
+        backend.componentAvailable = true
+        backend.returnsStandInUnit = true
+        let engine = NSObject()
+        backend.activeEngineID = ObjectIdentifier(engine)
+        let manager = AudioEngineManager(
+            hardware: MockAudioHardware(devices: [interface], defaultInputID: 10, defaultOutputID: 10),
+            backend: backend,
+            microphonePermission: MockMicrophonePermission(),
+            userDefaults: makeIsolatedDefaults(),
+            stateDirectoryURL: makeStateDirectory()
+        )
+        manager.activate()
+        await waitUntil { manager.activeUnit != nil }
+        manager.startEngine()
+        await waitUntil { manager.isRunning }
+        return (manager, backend, engine)
+    }
+
+    @MainActor
+    func testEngineStoppedByAConfigurationChangeIsReportedInsteadOfShownAsActive() async {
+        let rig = await makeRunningManager()
+        let stopsWhileRunning = rig.backend.stopCount
+
+        rig.backend.simulateEngineStoppingItself()
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: rig.engine)
+        await waitUntil { rig.manager.engineState.isError }
+        XCTAssertEqual(rig.manager.statusMessage, "Audio device configuration changed. Engine stopped.")
+        XCTAssertNil(rig.manager.estimatedRoundTripLatencyMs)
+        await waitUntil { rig.backend.stopCount > stopsWhileRunning }
+        XCTAssertEqual(rig.backend.configureCount, 1)
+
+        // Start brings the engine back deliberately
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+        XCTAssertEqual(rig.backend.configureCount, 2)
+        rig.manager.stopEngineSynchronouslyForTermination()
+    }
+
+    @MainActor
+    func testConfigurationChangeThatLeavesTheEngineRunningChangesNothing() async throws {
+        let rig = await makeRunningManager()
+        let stopsWhileRunning = rig.backend.stopCount
+
+        // The engine is still running, so there is nothing to recover from
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: rig.engine)
+        try await Task.sleep(nanoseconds: 300_000_000)
+        XCTAssertTrue(rig.manager.isRunning)
+
+        // The notification is about another engine, not the active one
+        rig.backend.simulateEngineStoppingItself()
+        NotificationCenter.default.post(name: .AVAudioEngineConfigurationChange, object: NSObject())
+        try await Task.sleep(nanoseconds: 300_000_000)
+
+        XCTAssertTrue(rig.manager.isRunning)
+        XCTAssertEqual(rig.backend.stopCount, stopsWhileRunning)
+        XCTAssertEqual(rig.backend.configureCount, 1)
+        rig.manager.stopEngineSynchronouslyForTermination()
     }
 
     @MainActor

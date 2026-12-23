@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - The title-bar part of the sidebar and divider no longer freezes during the sidebar slide.
+- **Audio configuration change:** when the output engine stops itself after a hardware configuration change (a new sample rate, for example), Pluck stops and says so instead of still showing "Engine active."
 
 ## [1.1] - 2026-12-21
 
