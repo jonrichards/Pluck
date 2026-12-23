@@ -18,6 +18,8 @@ private final class MockAudioHardware: AudioHardwareProviding, @unchecked Sendab
     var createdAggregateID: AudioDeviceID = 9000
     var listenerQueue: DispatchQueue?
     var listenerBlock: (@Sendable () -> Void)?
+    /// When set, holds the audio queue at the start of passive activation until signalled.
+    var activationGate: DispatchSemaphore?
 
     init(devices: [AudioDevice], defaultInputID: AudioDeviceID? = nil, defaultOutputID: AudioDeviceID? = nil) {
         self.devices = devices
@@ -28,7 +30,9 @@ private final class MockAudioHardware: AudioHardwareProviding, @unchecked Sendab
     func destroyAllOrphanedAggregateDevices() {
         lock.lock()
         destroyedOrphansCount += 1
+        let gate = activationGate
         lock.unlock()
+        gate?.wait()
     }
 
     func getAllDevices() -> [AudioDevice] {
@@ -189,11 +193,44 @@ private final class MockAudioBackend: AudioBackendControlling, @unchecked Sendab
         lock.withLock { _customMIDIScheduleBlock }
     }
 
+    /// Component subtypes the backend was asked to instantiate, in order.
+    var instantiatedSubTypes: [OSType] {
+        lock.withLock { _instantiatedSubTypes }
+    }
+    private var _instantiatedSubTypes: [OSType] = []
+
+    /// When true, instantiation completions are held until `completeNextInstantiation()`.
+    var defersInstantiation: Bool {
+        get { lock.withLock { _defersInstantiation } }
+        set { lock.withLock { _defersInstantiation = newValue } }
+    }
+    private var _defersInstantiation = false
+    private var _deferredCompletions: [@Sendable (AVAudioUnit?, Error?) -> Void] = []
+
+    var deferredInstantiationCount: Int {
+        lock.withLock { _deferredCompletions.count }
+    }
+
+    func completeNextInstantiation() {
+        let completion: (@Sendable (AVAudioUnit?, Error?) -> Void)? = lock.withLock {
+            _deferredCompletions.isEmpty ? nil : _deferredCompletions.removeFirst()
+        }
+        completion?(AVAudioUnitDelay(), nil)
+    }
+
     func isComponentAvailable(_ desc: AudioComponentDescription) -> Bool {
         lock.withLock { _availableSubTypes.contains(desc.componentSubType) }
     }
 
     func instantiateAudioUnit(_ desc: AudioComponentDescription, completion: @escaping @Sendable (AVAudioUnit?, Error?) -> Void) {
+        let deferred: Bool = lock.withLock {
+            _instantiatedSubTypes.append(desc.componentSubType)
+            if _defersInstantiation {
+                _deferredCompletions.append(completion)
+            }
+            return _defersInstantiation
+        }
+        if deferred { return }
         if returnsStandInUnit {
             completion(AVAudioUnitDelay(), nil)
             return
@@ -249,6 +286,23 @@ private final class MockUserDefaults: UserDefaults, @unchecked Sendable {
 
     override func set(_ value: Any?, forKey defaultName: String) {
         lock.withLock { values[defaultName] = value }
+    }
+}
+
+private final class LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Value
+
+    init(_ value: Value) {
+        _value = value
+    }
+
+    var value: Value {
+        lock.withLock { _value }
+    }
+
+    func mutate(_ body: (inout Value) -> Void) {
+        lock.withLock { body(&_value) }
     }
 }
 
@@ -875,42 +929,409 @@ final class PluckTests: XCTestCase {
         XCTAssertTrue(report.contains("Plugin:"))
     }
 
-    @MainActor
-    func testSwitchingToTheOtherPluginRelaunchesInsteadOfLoadingItInProcess() throws {
-        let tempDir = makeStateDirectory()
+    // MARK: - Plugin Isolation
 
+    private static let stadiumSubType = SupportedPlugin.helixStadiumNative.componentDescription.componentSubType
+    private static let nativeSubType = SupportedPlugin.helixNative.componentDescription.componentSubType
+    private static let selectedPluginKey = "pluck.selectedPlugin"
+
+    @MainActor
+    private func makeIsolationRig(
+        standIn: Bool = true,
+        pluginGuard: PluginProcessGuard = PluginProcessGuard(),
+        defaults: UserDefaults? = nil,
+        stateDirectory: URL? = nil
+    ) -> (manager: AudioEngineManager, backend: MockAudioBackend, hardware: MockAudioHardware, defaults: UserDefaults, stateDirectory: URL) {
+        let directory = stateDirectory ?? makeStateDirectory()
+        let dev = AudioDevice(deviceID: 10, name: "Interface", uid: "if-uid", inputChannels: 2, outputChannels: 2, sampleRate: 48000)
         let backend = MockAudioBackend()
         backend.componentAvailable = true
-        backend.returnsStandInUnit = true
-        let defaults = makeIsolatedDefaults()
+        backend.returnsStandInUnit = standIn
+        let userDefaults = defaults ?? makeIsolatedDefaults()
+        let hardware = MockAudioHardware(devices: [dev], defaultInputID: 10, defaultOutputID: 10)
         let manager = AudioEngineManager(
-            hardware: MockAudioHardware(devices: []),
+            hardware: hardware,
             backend: backend,
-            userDefaults: defaults,
-            stateDirectoryURL: tempDir
+            pluginGuard: pluginGuard,
+            microphonePermission: MockMicrophonePermission(),
+            userDefaults: userDefaults,
+            stateDirectoryURL: directory
         )
+        return (manager, backend, hardware, userDefaults, directory)
+    }
+
+    private func delayTime(inPresetAt url: URL) throws -> TimeInterval {
+        let data = try Data(contentsOf: url)
+        let state = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any])
+        let unit = AVAudioUnitDelay()
+        unit.auAudioUnit.fullState = state
+        return unit.delayTime
+    }
+
+    @MainActor
+    func testSwitchingToTheOtherPluginRelaunchesInsteadOfLoadingItInProcess() async throws {
+        let rig = makeIsolationRig()
         var relaunches = 0
-        manager.relaunchHandler = { relaunches += 1 }
-
-        manager.activate()
-        let deadline = Date().addingTimeInterval(5)
-        while manager.pluginLoadedInProcess == nil && Date() < deadline {
-            RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+        rig.manager.relaunchHandler = {
+            relaunches += 1
+            return true
         }
-        XCTAssertEqual(manager.pluginLoadedInProcess, .helixStadiumNative)
-        let loadedUnit = try XCTUnwrap(manager.activeUnit)
 
-        // Re-selecting the loaded plugin neither relaunches nor reloads.
-        manager.selectPlugin(.helixStadiumNative)
+        rig.manager.activate()
+        XCTAssertEqual(rig.manager.pluginReservedForProcess, .helixStadiumNative)
+        await waitUntil { rig.manager.activeUnit != nil }
+        let loadedUnit = try XCTUnwrap(rig.manager.activeUnit)
+
+        // Re-selecting the loaded plugin neither relaunches nor reloads
+        rig.manager.selectPlugin(.helixStadiumNative)
         XCTAssertEqual(relaunches, 0)
 
-        // Switching to the other plugin saves the choice and relaunches, leaving this process's plugin alone.
-        manager.selectPlugin(.helixNative)
+        // Switching to the other plugin saves the choice and relaunches, leaving this process's plugin alone
+        rig.manager.selectPlugin(.helixNative)
         XCTAssertEqual(relaunches, 1)
-        XCTAssertEqual(manager.selectedPlugin, .helixNative)
-        XCTAssertEqual(defaults.string(forKey: "pluck.selectedPlugin"), SupportedPlugin.helixNative.rawValue)
-        XCTAssertTrue(manager.activeUnit === loadedUnit)
-        XCTAssertEqual(manager.pluginLoadedInProcess, .helixStadiumNative)
+        XCTAssertTrue(rig.manager.isRelaunching)
+        XCTAssertEqual(rig.manager.selectedPlugin, .helixNative)
+        XCTAssertEqual(rig.defaults.string(forKey: Self.selectedPluginKey), SupportedPlugin.helixNative.rawValue)
+        XCTAssertTrue(rig.manager.activeUnit === loadedUnit)
+        XCTAssertEqual(rig.manager.pluginReservedForProcess, .helixStadiumNative)
+
+        // Until the process exits, nothing may start, switch or rescan, but panic still stops audio
+        rig.manager.startEngine()
+        rig.manager.selectPlugin(.helixStadiumNative)
+        rig.manager.rescanPlugins()
+        let stopsBeforePanic = rig.backend.stopCount
+        rig.manager.stopEngine()
+        await waitUntil { rig.backend.stopCount > stopsBeforePanic }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertFalse(rig.manager.isRunning)
+        XCTAssertFalse(rig.manager.engineState.isError)
+        XCTAssertTrue(rig.manager.activeUnit === loadedUnit)
+        XCTAssertEqual(rig.backend.configureCount, 0)
+        XCTAssertEqual(rig.manager.selectedPlugin, .helixNative)
+        XCTAssertEqual(relaunches, 1)
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType])
+    }
+
+    @MainActor
+    func testRelaunchSavesPresetBeforeHandlerAndNextLaunchRestoresEachPlugin() async throws {
+        let rig = makeIsolationRig()
+        let stadiumPresetURL = try XCTUnwrap(rig.manager.pluginStateURL(for: .helixStadiumNative))
+        let nativePresetURL = try XCTUnwrap(rig.manager.pluginStateURL(for: .helixNative))
+
+        // A Native preset from an earlier session, distinct from what Stadium is about to save
+        let earlierNativeUnit = AVAudioUnitDelay()
+        earlierNativeUnit.delayTime = 0.25
+        let earlierNativeState = try XCTUnwrap(earlierNativeUnit.auAudioUnit.fullState)
+        try PropertyListSerialization.data(fromPropertyList: earlierNativeState, format: .binary, options: 0).write(to: nativePresetURL)
+
+        rig.manager.activate()
+        await waitUntil { rig.manager.activeUnit != nil }
+        let stadiumUnit = try XCTUnwrap(rig.manager.activeUnit as? AVAudioUnitDelay)
+        stadiumUnit.delayTime = 0.5
+
+        var stadiumDelaySeenByHandler: TimeInterval?
+        rig.manager.relaunchHandler = {
+            stadiumDelaySeenByHandler = try? self.delayTime(inPresetAt: stadiumPresetURL)
+            return true
+        }
+        rig.manager.selectPlugin(.helixNative)
+        XCTAssertEqual(try XCTUnwrap(stadiumDelaySeenByHandler), 0.5, accuracy: 0.001)
+
+        // The next process loads Native with its own preset and leaves Stadium's untouched
+        let relaunched = makeIsolationRig(defaults: rig.defaults, stateDirectory: rig.stateDirectory)
+        relaunched.manager.activate()
+        await waitUntil { relaunched.manager.activeUnit != nil }
+        XCTAssertEqual(relaunched.manager.loadedPlugin, .helixNative)
+        XCTAssertEqual(relaunched.backend.instantiatedSubTypes, [Self.nativeSubType])
+        let nativeUnit = try XCTUnwrap(relaunched.manager.activeUnit as? AVAudioUnitDelay)
+        XCTAssertEqual(nativeUnit.delayTime, 0.25, accuracy: 0.001)
+        XCTAssertEqual(try delayTime(inPresetAt: stadiumPresetURL), 0.5, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testFailedInitialLoadThenSelectingOtherPluginRelaunches() async throws {
+        let rig = makeIsolationRig(standIn: false)
+        var relaunches = 0
+        rig.manager.relaunchHandler = {
+            relaunches += 1
+            return true
+        }
+
+        rig.manager.activate()
+        await waitUntil { rig.manager.engineState.isError }
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType])
+
+        // The failed attempt may have registered Stadium's classes, so Native needs a new process
+        rig.backend.returnsStandInUnit = true
+        rig.manager.selectPlugin(.helixNative)
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertEqual(relaunches, 1)
+        XCTAssertEqual(rig.manager.pluginReservedForProcess, .helixStadiumNative)
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType])
+    }
+
+    @MainActor
+    func testSelectingOtherPluginBeforeFirstLoadStartsStillRelaunches() async throws {
+        let rig = makeIsolationRig()
+        var relaunches = 0
+        rig.manager.relaunchHandler = {
+            relaunches += 1
+            return false
+        }
+
+        // The worker is held before it reaches the loader, but activation already reserved Stadium
+        let activationGate = DispatchSemaphore(value: 0)
+        rig.hardware.activationGate = activationGate
+        rig.manager.activate()
+        rig.manager.selectPlugin(.helixNative)
+        activationGate.signal()
+        XCTAssertEqual(relaunches, 1)
+
+        await waitUntil { rig.manager.activeUnit != nil }
+        XCTAssertEqual(rig.manager.loadedPlugin, .helixStadiumNative)
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType])
+    }
+
+    @MainActor
+    func testFailedRelaunchThenStartKeepsTheLoadedPlugin() async throws {
+        let defaults = makeIsolatedDefaults()
+        defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
+        let rig = makeIsolationRig(defaults: defaults)
+        var relaunches = 0
+        rig.manager.relaunchHandler = {
+            relaunches += 1
+            return false
+        }
+
+        rig.manager.activate()
+        await waitUntil { rig.manager.activeUnit != nil }
+        let loadedUnit = try XCTUnwrap(rig.manager.activeUnit)
+
+        // The relaunch cannot be scheduled, so the selection and saved preference roll back
+        rig.manager.selectPlugin(.helixNative)
+        XCTAssertEqual(relaunches, 1)
+        XCTAssertFalse(rig.manager.isRelaunching)
+        XCTAssertTrue(rig.manager.engineState.isError)
+        XCTAssertEqual(rig.manager.selectedPlugin, .helixStadiumNative)
+        XCTAssertEqual(defaults.string(forKey: Self.selectedPluginKey), SupportedPlugin.helixStadiumNative.rawValue)
+
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType])
+        XCTAssertEqual(rig.manager.loadedPlugin, .helixStadiumNative)
+        XCTAssertTrue(rig.manager.activeUnit === loadedUnit)
+
+        // Asking again retries the relaunch instead of being swallowed as already selected
+        rig.manager.selectPlugin(.helixNative)
+        XCTAssertEqual(relaunches, 2)
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType])
+        rig.manager.stopEngineSynchronouslyForTermination()
+    }
+
+    @MainActor
+    func testFailedRelaunchWithoutSavedPreferenceLeavesNoneBehind() async throws {
+        let rig = makeIsolationRig()
+        rig.manager.relaunchHandler = { false }
+
+        rig.manager.activate()
+        await waitUntil { rig.manager.activeUnit != nil }
+        rig.manager.selectPlugin(.helixNative)
+
+        XCTAssertEqual(rig.manager.selectedPlugin, .helixStadiumNative)
+        XCTAssertNil(rig.defaults.string(forKey: Self.selectedPluginKey))
+    }
+
+    @MainActor
+    func testRescanAfterUninstallThenStartDoesNotLoadOtherPlugin() async throws {
+        let rig = makeIsolationRig()
+        var relaunches = 0
+        rig.manager.relaunchHandler = {
+            relaunches += 1
+            return false
+        }
+
+        rig.manager.activate()
+        await waitUntil { rig.manager.activeUnit != nil }
+        let loadedUnit = try XCTUnwrap(rig.manager.activeUnit)
+
+        // Stadium is uninstalled while loaded, leaving Native as the only fallback
+        rig.backend.availableSubTypes = [Self.nativeSubType]
+        rig.manager.rescanPlugins()
+        XCTAssertEqual(relaunches, 1)
+        XCTAssertEqual(rig.manager.selectedPlugin, .helixStadiumNative)
+
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType])
+        XCTAssertEqual(rig.manager.loadedPlugin, .helixStadiumNative)
+        XCTAssertTrue(rig.manager.activeUnit === loadedUnit)
+        rig.manager.stopEngineSynchronouslyForTermination()
+    }
+
+    @MainActor
+    func testMissingRelaunchHandlerRefusesToSwitchPlugins() async throws {
+        let rig = makeIsolationRig()
+
+        rig.manager.activate()
+        await waitUntil { rig.manager.activeUnit != nil }
+
+        rig.manager.selectPlugin(.helixNative)
+        XCTAssertFalse(rig.manager.isRelaunching)
+        XCTAssertTrue(rig.manager.engineState.isError)
+        XCTAssertEqual(rig.manager.selectedPlugin, .helixStadiumNative)
+        XCTAssertNil(rig.defaults.string(forKey: Self.selectedPluginKey))
+
+        rig.manager.startEngine()
+        await waitUntil { rig.manager.isRunning }
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType])
+        XCTAssertEqual(rig.manager.loadedPlugin, .helixStadiumNative)
+        rig.manager.stopEngineSynchronouslyForTermination()
+    }
+
+    @MainActor
+    func testRetryingTheSamePluginAfterFailedLoadStaysInProcess() async throws {
+        let rig = makeIsolationRig(standIn: false)
+        var relaunches = 0
+        rig.manager.relaunchHandler = {
+            relaunches += 1
+            return true
+        }
+
+        rig.manager.activate()
+        await waitUntil { rig.manager.engineState.isError }
+
+        rig.backend.returnsStandInUnit = true
+        rig.manager.retryLoadingPlugin()
+        await waitUntil { rig.manager.activeUnit != nil }
+
+        XCTAssertEqual(relaunches, 0)
+        XCTAssertEqual(rig.manager.loadedPlugin, .helixStadiumNative)
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType, Self.stadiumSubType])
+    }
+
+    @MainActor
+    func testStaleLoadCompletionKeepsTheReservation() async throws {
+        let rig = makeIsolationRig()
+        rig.backend.defersInstantiation = true
+        var relaunches = 0
+        rig.manager.relaunchHandler = {
+            relaunches += 1
+            return false
+        }
+
+        // Two attempts at Stadium are in flight; the first is superseded and will complete stale
+        rig.manager.activate()
+        await waitUntil { rig.backend.deferredInstantiationCount == 1 }
+        rig.manager.selectPlugin(.helixStadiumNative)
+        await waitUntil { rig.backend.deferredInstantiationCount == 2 }
+
+        // Native is refused while Stadium is still loading
+        rig.manager.selectPlugin(.helixNative)
+        XCTAssertEqual(relaunches, 1)
+        XCTAssertEqual(rig.manager.selectedPlugin, .helixStadiumNative)
+
+        rig.backend.completeNextInstantiation()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertNil(rig.manager.activeUnit)
+        XCTAssertEqual(rig.manager.pluginReservedForProcess, .helixStadiumNative)
+
+        rig.backend.completeNextInstantiation()
+        await waitUntil { rig.manager.activeUnit != nil }
+        XCTAssertEqual(rig.manager.loadedPlugin, .helixStadiumNative)
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [Self.stadiumSubType, Self.stadiumSubType])
+    }
+
+    @MainActor
+    func testWorkerNeverAsksBackendForPluginTheProcessIsNotReservedFor() async throws {
+        // Another loader in this process already attempted Native
+        let pluginGuard = PluginProcessGuard()
+        pluginGuard.reserve(.helixNative)
+        let defaults = makeIsolatedDefaults()
+        defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
+        let rig = makeIsolationRig(pluginGuard: pluginGuard, defaults: defaults)
+
+        rig.manager.activate()
+        await waitUntil { rig.manager.engineState.isError }
+
+        XCTAssertEqual(rig.backend.instantiatedSubTypes, [])
+        XCTAssertNil(rig.manager.activeUnit)
+        XCTAssertEqual(pluginGuard.reservedPlugin, .helixNative)
+    }
+
+    func testPluginProcessGuardReservesBeforeCallingTheLoader() {
+        let pluginGuard = PluginProcessGuard()
+        XCTAssertNil(pluginGuard.reservedPlugin)
+
+        var reservationSeenByLoader: SupportedPlugin?
+        var loadedSubTypes: [OSType] = []
+        pluginGuard.instantiate(.helixStadiumNative, using: { desc, completion in
+            reservationSeenByLoader = pluginGuard.reservedPlugin
+            loadedSubTypes.append(desc.componentSubType)
+            completion(AVAudioUnitDelay(), nil)
+        }, completion: { _, _ in })
+
+        XCTAssertEqual(reservationSeenByLoader, .helixStadiumNative)
+        XCTAssertEqual(loadedSubTypes, [Self.stadiumSubType])
+    }
+
+    func testPluginProcessGuardKeepsReservationAfterFailedAndStaleLoads() {
+        let pluginGuard = PluginProcessGuard()
+        let loadedSubTypes = LockedBox<[OSType]>([])
+        let pendingCompletions = LockedBox<[@Sendable (AVAudioUnit?, Error?) -> Void]>([])
+        let loader: PluginProcessGuard.Loader = { desc, completion in
+            loadedSubTypes.mutate { $0.append(desc.componentSubType) }
+            pendingCompletions.mutate { $0.append(completion) }
+        }
+        let results = LockedBox<[String]>([])
+        let record: @Sendable (AVAudioUnit?, Error?) -> Void = { unit, error in
+            if let reserved = error as? PluginProcessReservedError {
+                results.mutate { $0.append("refused:\(reserved.reserved.rawValue)") }
+            } else {
+                results.mutate { $0.append(unit == nil ? "failed" : "loaded") }
+            }
+        }
+
+        // The first attempt is still in flight when the other plugin is requested
+        pluginGuard.instantiate(.helixStadiumNative, using: loader, completion: record)
+        pluginGuard.instantiate(.helixNative, using: loader, completion: record)
+        XCTAssertEqual(results.value, ["refused:helix-stadium-native"])
+
+        // The first attempt fails late; the process stays reserved for it
+        pendingCompletions.value[0](nil, NSError(domain: "Test", code: -1))
+        XCTAssertEqual(pluginGuard.reservedPlugin, .helixStadiumNative)
+        pluginGuard.instantiate(.helixNative, using: loader, completion: record)
+        XCTAssertEqual(results.value, ["refused:helix-stadium-native", "failed", "refused:helix-stadium-native"])
+
+        // Retrying the reserved plugin reaches the loader again
+        pluginGuard.instantiate(.helixStadiumNative, using: loader, completion: record)
+        XCTAssertEqual(loadedSubTypes.value, [Self.stadiumSubType, Self.stadiumSubType])
+    }
+
+    func testPluginProcessGuardLetsOnlyOnePluginReachTheLoaderConcurrently() {
+        let pluginGuard = PluginProcessGuard()
+        let loadedSubTypes = LockedBox<[OSType]>([])
+        let refusals = LockedBox<Int>(0)
+        let attempts = 200
+
+        DispatchQueue.concurrentPerform(iterations: attempts) { index in
+            let plugin: SupportedPlugin = index.isMultiple(of: 2) ? .helixNative : .helixStadiumNative
+            pluginGuard.instantiate(plugin, using: { desc, completion in
+                loadedSubTypes.mutate { $0.append(desc.componentSubType) }
+                completion(nil, nil)
+            }, completion: { _, error in
+                if error is PluginProcessReservedError {
+                    refusals.mutate { $0 += 1 }
+                }
+            })
+        }
+
+        let reserved = try? XCTUnwrap(pluginGuard.reservedPlugin)
+        XCTAssertEqual(Set(loadedSubTypes.value), [reserved?.componentDescription.componentSubType])
+        XCTAssertEqual(loadedSubTypes.value.count, attempts / 2)
+        XCTAssertEqual(refusals.value, attempts / 2)
     }
 
     // MARK: - MIDI Support Tests

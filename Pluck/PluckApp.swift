@@ -20,13 +20,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.manager = manager
         self.updateController = Self.isTesting ? nil : UpdateController(audioManager: manager)
         super.init()
-        manager?.relaunchHandler = { [weak self] in self?.relaunch() }
+        manager?.relaunchHandler = { [weak self] in self?.relaunch() ?? false }
     }
 
     /// Quits and reopens Pluck, so the newly selected plugin loads into a fresh process.
     /// A detached shell waits for this process to exit before reopening the app, so the
     /// two never run at once (and never compete for the audio devices).
-    private func relaunch() {
+    /// Returns false when the relaunch could not be scheduled; Pluck then keeps running.
+    private func relaunch() -> Bool {
         let pid = ProcessInfo.processInfo.processIdentifier
         let task = Process()
         task.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -39,9 +40,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             try task.run()
         } catch {
             NSLog("Pluck: could not schedule relaunch: \(error)")
-            return
+            return false
         }
         NSApp.terminate(nil)
+        return true
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
