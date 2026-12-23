@@ -1567,7 +1567,7 @@ final class PluckTests: XCTestCase {
     func testSwitchWhileRunningShowsResumeHintOnceAfterRelaunchAndNeverStartsAudio() async throws {
         let defaults = makeIsolatedDefaults()
         defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
-        let first = try makeIsolationRig(defaults: defaults)
+        let first = makeIsolationRig(defaults: defaults)
         first.manager.relaunchHandler = { true }
         first.manager.activate()
         await waitUntil { first.manager.activeUnit != nil }
@@ -1580,7 +1580,7 @@ final class PluckTests: XCTestCase {
         first.manager.stopEngineSynchronouslyForTermination()
 
         // The relaunched process loads the other plugin and shows the hint, with audio still stopped
-        let second = try makeIsolationRig(defaults: defaults, stateDirectory: first.stateDirectory)
+        let second = makeIsolationRig(defaults: defaults, stateDirectory: first.stateDirectory)
         second.manager.activate()
         await waitUntil { second.manager.activeUnit != nil }
         XCTAssertEqual(second.manager.engineState, .ready(.helixNative, stoppedForSwitch: true))
@@ -1595,7 +1595,7 @@ final class PluckTests: XCTestCase {
         XCTAssertEqual(second.backend.configureCount, 0)
 
         // A later, unrelated launch has no hint
-        let third = try makeIsolationRig(defaults: defaults, stateDirectory: first.stateDirectory)
+        let third = makeIsolationRig(defaults: defaults, stateDirectory: first.stateDirectory)
         third.manager.activate()
         await waitUntil { third.manager.activeUnit != nil }
         XCTAssertEqual(third.manager.engineState, .ready(.helixNative, stoppedForSwitch: false))
@@ -1605,7 +1605,7 @@ final class PluckTests: XCTestCase {
     func testSwitchWhileIdleLeavesNoResumeHint() async throws {
         let defaults = makeIsolatedDefaults()
         defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
-        let first = try makeIsolationRig(defaults: defaults)
+        let first = makeIsolationRig(defaults: defaults)
         first.manager.relaunchHandler = { true }
         first.manager.activate()
         await waitUntil { first.manager.activeUnit != nil }
@@ -1614,7 +1614,7 @@ final class PluckTests: XCTestCase {
         XCTAssertTrue(first.manager.isRelaunching)
         XCTAssertNil(defaults.string(forKey: Self.resumeHintKey))
 
-        let second = try makeIsolationRig(defaults: defaults, stateDirectory: first.stateDirectory)
+        let second = makeIsolationRig(defaults: defaults, stateDirectory: first.stateDirectory)
         second.manager.activate()
         await waitUntil { second.manager.activeUnit != nil }
         XCTAssertEqual(second.manager.engineState, .ready(.helixNative, stoppedForSwitch: false))
@@ -1624,7 +1624,7 @@ final class PluckTests: XCTestCase {
     func testRelaunchThatDoesNotHappenTakesTheResumeHintBack() async throws {
         let defaults = makeIsolatedDefaults()
         defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
-        let rig = try makeIsolationRig(defaults: defaults)
+        let rig = makeIsolationRig(defaults: defaults)
         var relaunchCanBeScheduled = false
         rig.manager.relaunchHandler = { relaunchCanBeScheduled }
         rig.manager.activate()
@@ -1648,7 +1648,7 @@ final class PluckTests: XCTestCase {
         rig.manager.stopEngineSynchronouslyForTermination()
 
         // The next launch is an ordinary one
-        let next = try makeIsolationRig(defaults: defaults, stateDirectory: rig.stateDirectory)
+        let next = makeIsolationRig(defaults: defaults, stateDirectory: rig.stateDirectory)
         next.manager.activate()
         await waitUntil { next.manager.activeUnit != nil }
         XCTAssertEqual(next.manager.engineState, .ready(.helixStadiumNative, stoppedForSwitch: false))
@@ -1660,7 +1660,7 @@ final class PluckTests: XCTestCase {
         defaults.set(SupportedPlugin.helixStadiumNative.rawValue, forKey: Self.selectedPluginKey)
         defaults.set(SupportedPlugin.helixNative.rawValue, forKey: Self.resumeHintKey)
 
-        let rig = try makeIsolationRig(defaults: defaults)
+        let rig = makeIsolationRig(defaults: defaults)
         rig.manager.activate()
         await waitUntil { rig.manager.activeUnit != nil }
         XCTAssertEqual(rig.manager.engineState, .ready(.helixStadiumNative, stoppedForSwitch: false))
@@ -1675,7 +1675,7 @@ final class PluckTests: XCTestCase {
         let defaults = makeIsolatedDefaults()
         defaults.set(SupportedPlugin.helixNative.rawValue, forKey: Self.selectedPluginKey)
         defaults.set(SupportedPlugin.helixNative.rawValue, forKey: Self.resumeHintKey)
-        let rig = try makeIsolationRig(defaults: defaults)
+        let rig = makeIsolationRig(defaults: defaults)
 
         let host = NSHostingView(rootView: ContentView(manager: rig.manager).defaultAppStorage(viewDefaults))
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1400, height: 760), styleMask: [.titled], backing: .buffered, defer: false)
