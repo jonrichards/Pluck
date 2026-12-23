@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Plugin switcher** buttons use the same flat style as the title-bar sidebar and engine buttons, with quick tooltips showing `Cmd+1` and `Cmd+2`.
 - **In-process AU hosting, one plugin per launch:** the editor now resizes in step with the sidebar slide. Switching to the other plugin restarts Pluck (about 2 s) so the two plugins never share a process. See `docs/plugin-loading.md`.
 - **Editor sizing:** the editor fills the window down to the plugin's minimum, instead of keeping its default size and being clipped in smaller windows.
+- **Auto-fit:** the window is fitted to the plugin's default editor size on a first launch only. A restored window, including after a plugin switch, keeps the size it was left at.
 
 ### Fixed
 - The title-bar part of the sidebar and divider no longer freezes during the sidebar slide.
@@ -23,6 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Relaunch helper:** gives up after 15 s if Pluck has not quit, so quitting later no longer reopens the app, and logs when the app can't be reopened.
 - **Resume prompt:** switching plugins while the engine is running prompts `Ctrl+Space` to resume again after the restart, also above the editor while the sidebar is hidden. Audio never restarts by itself.
 - **Engine errors with the sidebar hidden:** a failed start, a denied microphone permission, or a disconnected device now shows above the plugin editor, with buttons to show the sidebar or open Privacy Settings. Before, the error was only visible in the sidebar.
+- **Window growth:** a window too small for the editor's minimum grows once per geometry instead of retrying every 0.3 s when the screen has no room, is left alone in full screen, and is no longer shrunk or moved when it cannot grow.
 
 ## [1.1] - 2026-12-21
 

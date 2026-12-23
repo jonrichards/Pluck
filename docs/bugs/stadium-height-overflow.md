@@ -29,11 +29,11 @@ The inset is half the shortfall in both cases, which fits the centring.
   - Setting the window's frame directly to 600 pt is corrected back to 640 pt by SwiftUI.
 
   Only macOS's window restoration after a relaunch produced the bad size.
-- **1.1's auto-fit doesn't step in:** 1.1 resizes the window to the plugin's default size when the editor loads. On this branch that never happens, because the editor finishes loading before it's in a window, so the auto-fit returns early.
+- **Auto-fit doesn't step in:** 1.1 resized the window to the plugin's default size whenever the editor loaded. In PR #4 that never happened, because the editor finished loading before it was in a window, so the auto-fit returned early. Auto-fit now waits for the window, but applies to a first launch only, so a restored window still relies on the mitigation below.
 
 ## Mitigation
 
-Whenever the area below the title bar is smaller than the plugin's minimum editor size, outside a live resize, the editor's scroll view grows the window by the shortfall. It waits 0.3 s so layout and the sidebar slide settle first, keeps the title bar where it is, and stays within the screen. This doesn't depend on winning the restore race.
+Whenever the area below the title bar is smaller than the plugin's minimum editor size, outside a live resize, the editor's scroll view grows the window by the shortfall. It waits 0.3 s so layout and the sidebar slide settle first, keeps the title bar where it is, and stays within the screen. This doesn't depend on winning the restore race. It is skipped in full screen, never shrinks or moves a window it cannot grow, and tries once per geometry: when the screen has no room the editor scrolls, and nothing is tried again until the window, the visible area, the minimum or the screen changes.
 
 It took three tries to get right:
 
@@ -44,4 +44,5 @@ It took three tries to get right:
 ## Open questions
 
 - Why does the restore sometimes settle at the minimum height for the whole window rather than for the area below the title bar?
-- Should 1.1's auto-fit be repaired? If it worked, every launch, and so every plugin switch, would reset the window to the plugin's default size, overriding the size the user last left it at.
+- Should a restored window ever be refitted? Auto-fit now runs on a first launch only, because fitting on every launch, and so on every plugin switch, would override the size the user last left the window at (see rules 7 and 8 in [Plugin editor minimum sizes](../plugin-editor-sizing.md)).
+- The mitigation's geometry and scheduling are unit-tested with the two occurrences above, but the restore race itself has not been reproduced in a test, and full-screen behaviour has not been checked with a real editor.
